@@ -1,3 +1,12 @@
+> **Unofficial audit & fixes snapshot.** This repository is a third-party, MIT-licensed
+> snapshot of [shiyu-coder/Kronos](https://github.com/shiyu-coder/Kronos) with
+> audit-driven code fixes. Pretrained weights are unchanged; no affiliation with the
+> upstream authors. See [FIXES.md](FIXES.md) and
+> [docs/AUDIT_REPORT.md](docs/AUDIT_REPORT.md) for the full findings and behavior changes.
+>
+> **非官方审计与修复快照**：保留上游 MIT 版权，不修改预训练权重。修复清单见
+> [FIXES.md](FIXES.md)，分层审计报告见 [docs/AUDIT_REPORT.md](docs/AUDIT_REPORT.md)。
+
 <div align="center">
   <h2><b>Kronos: A Foundation Model for the Language of Financial Markets </b></h2>
 </div>

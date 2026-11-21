@@ -1,0 +1,1598 @@
+diff --git a/examples/get_akshare_date_2024-2025_x.py b/examples/get_akshare_date_2024-2025_x.py
+index 070ecf8..073b889 100644
+--- a/examples/get_akshare_date_2024-2025_x.py
++++ b/examples/get_akshare_date_2024-2025_x.py
+@@ -5,6 +5,13 @@ from datetime import datetime, timedelta
+ import os
+ import time
+ import random
++import sys
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++from trade_calendar import get_trading_days
++
++# 真实数据源全部失败时，默认不再伪造 K 线
++ALLOW_SYNTHETIC_FALLBACK = False
+ 
+ 
+ def get_stock_market(stock_code):
+@@ -213,7 +220,7 @@ def get_stock_data_akshare(stock_code="002354", start_year=2024, end_year=2025):
+         # 获取数据
+         df = ak.stock_zh_a_hist(symbol=stock_code, period="daily",
+                                start_date=start_date, end_date=end_date,
+-                               adjust="qfq")
++                               adjust="")
+ 
+         if df is not None and not df.empty:
+             # 重命名列以匹配我们的格式
+@@ -377,20 +384,29 @@ def get_stock_data_with_retry(stock_code="002354", start_year=2024, end_year=202
+             else:
+                 print(f"⚠️ 数据未包含目标年份数据")
+ 
+-    print("❌ 所有真实数据源都失败，使用示例数据...")
+-    return create_sample_data(stock_code, start_year, end_year)
++    print("❌ 所有真实数据源都失败")
++    if ALLOW_SYNTHETIC_FALLBACK:
++        print("⚠️ 使用合成示例数据（仅用于界面测试，结果无市场含义）")
++        return create_sample_data(stock_code, start_year, end_year)
++
++    raise RuntimeError(
++        f"无法获取 {stock_code} 的真实行情，且已禁用合成数据回退。"
++        "请检查网络/数据源，或在明确知道后果时将 ALLOW_SYNTHETIC_FALLBACK 设为 True。"
++    )
+ 
+ 
+ def create_sample_data(stock_code="002354", start_year=2024, end_year=2025):
+     """
+     创建更真实的示例数据
++
++    WARNING: synthetic random walk, not market data. Only for UI smoke tests.
+     """
+     print(f"📊 创建 {start_year}-{end_year} 年的示例数据...")
+ 
+     # 生成交易日（排除周末）
+     start_date = datetime(start_year, 1, 1)
+     end_date = datetime.now()
+-    all_dates = pd.bdate_range(start=start_date, end=end_date, freq='B')
++    all_dates = get_trading_days(start_date, end_date)
+ 
+     # 只保留目标年份的数据
+     trading_dates = [date for date in all_dates if start_year <= date.year <= end_year]
+diff --git a/examples/get_date_new.py b/examples/get_date_new.py
+index 2819960..6c3512a 100644
+--- a/examples/get_date_new.py
++++ b/examples/get_date_new.py
+@@ -5,6 +5,13 @@ from datetime import datetime, timedelta
+ import os
+ import time
+ import random
++import sys
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++from trade_calendar import get_trading_days
++
++# 真实数据源全部失败时，默认不再伪造 K 线（合成随机游走会产生看似正常但无市场含义的结果）
++ALLOW_SYNTHETIC_FALLBACK = False
+ 
+ 
+ def get_stock_market(stock_code):
+@@ -197,7 +204,7 @@ def get_stock_data_akshare_all_history(stock_code="002354"):
+ 
+         # 获取所有历史数据
+         df = ak.stock_zh_a_hist(symbol=stock_code, period="daily",
+-                                adjust="qfq")
++                                adjust="")
+ 
+         if df is not None and not df.empty:
+             # 重命名列以匹配我们的格式
+@@ -371,13 +378,22 @@ def get_stock_data_with_retry_all_history(stock_code="002354", retry_count=2):
+             data.attrs['data_source'] = source_name
+             return data
+ 
+-    print("❌ 所有真实数据源都失败，使用示例数据...")
+-    return create_sample_data_all_history(stock_code)
++    print("❌ 所有真实数据源都失败")
++    if ALLOW_SYNTHETIC_FALLBACK:
++        print("⚠️ 使用合成示例数据（仅用于界面测试，结果无市场含义）")
++        return create_sample_data_all_history(stock_code)
++
++    raise RuntimeError(
++        f"无法获取 {stock_code} 的真实行情，且已禁用合成数据回退。"
++        "请检查网络/数据源，或在明确知道后果时将 ALLOW_SYNTHETIC_FALLBACK 设为 True。"
++    )
+ 
+ 
+ def create_sample_data_all_history(stock_code="002354"):
+     """
+     创建更真实的历史示例数据 - 从上市年份开始
++
++    WARNING: synthetic random walk, not market data. Only for UI smoke tests.
+     """
+     # 模拟不同股票的上市年份
+     list_years = {
+@@ -395,7 +411,7 @@ def create_sample_data_all_history(stock_code="002354"):
+     # 生成从上市年份到现在的交易日（排除周末）
+     start_date = datetime(list_year, 1, 1)
+     end_date = datetime.now()
+-    all_dates = pd.bdate_range(start=start_date, end=end_date, freq='B')
++    all_dates = get_trading_days(start_date, end_date)
+ 
+     # 生成更真实的股价数据
+     import numpy as np
+diff --git a/examples/prediction_akshare_2024-2025.py b/examples/prediction_akshare_2024-2025.py
+index 6b83eb2..6053143 100644
+--- a/examples/prediction_akshare_2024-2025.py
++++ b/examples/prediction_akshare_2024-2025.py
+@@ -424,8 +424,8 @@ def main(stock_code="002354", stock_name="天娱数科", data_dir="./data", pred
+         # 5. 准备输入数据
+         print("步骤5: 准备输入数据...")
+         # 使用最新的数据作为输入
+-        x_df = df.loc[-lookback:, ['open', 'high', 'low', 'close', 'volume', 'amount']].reset_index(drop=True)
+-        x_timestamp = df.loc[-lookback:, 'timestamps'].reset_index(drop=True)
++        x_df = df.iloc[-lookback:][['open', 'high', 'low', 'close', 'volume', 'amount']].reset_index(drop=True)
++        x_timestamp = df['timestamps'].iloc[-lookback:].reset_index(drop=True)
+ 
+         # 生成未来日期（考虑节假日）
+         last_historical_date = df['timestamps'].iloc[-1]
+@@ -462,7 +462,7 @@ def main(stock_code="002354", stock_name="天娱数科", data_dir="./data", pred
+         # 8. 可视化结果
+         print("步骤8: 生成可视化图表...")
+         # 使用最后一部分历史数据和预测数据
+-        kline_df = df.loc[-lookback:].reset_index(drop=True)
++        kline_df = df.iloc[-lookback:].reset_index(drop=True)
+         close_df, volume_df = plot_prediction_with_details(kline_df, pred_df, future_dates, stock_code, stock_name,
+                                                            pred_len, output_dir)
+ 
+diff --git a/examples/prediction_cn_markets_day.py b/examples/prediction_cn_markets_day.py
+index 93b28f9..35beda8 100644
+--- a/examples/prediction_cn_markets_day.py
++++ b/examples/prediction_cn_markets_day.py
+@@ -29,7 +29,9 @@ import akshare as ak
+ import matplotlib.pyplot as plt
+ import sys
+ sys.path.append("../")
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+ from model import Kronos, KronosTokenizer, KronosPredictor
++from trade_calendar import next_trading_days
+ 
+ save_dir = "./outputs"
+ os.makedirs(save_dir, exist_ok=True)
+@@ -112,7 +114,7 @@ def load_data(symbol: str) -> pd.DataFrame:
+ def prepare_inputs(df):
+     x_df = df.iloc[-LOOKBACK:][["open","high","low","close","volume","amount"]]
+     x_timestamp = df.iloc[-LOOKBACK:]["date"]
+-    y_timestamp = pd.bdate_range(start=df["date"].iloc[-1] + pd.Timedelta(days=1), periods=PRED_LEN)
++    y_timestamp = next_trading_days(df["date"].iloc[-1], PRED_LEN)
+     return x_df, pd.Series(x_timestamp), pd.Series(y_timestamp)
+ 
+ def apply_price_limits(pred_df, last_close, limit_rate=0.1):
+diff --git a/examples/prediction_new.py b/examples/prediction_new.py
+index 3646d98..0a2e903 100644
+--- a/examples/prediction_new.py
++++ b/examples/prediction_new.py
+@@ -14,8 +14,22 @@ from typing import Dict, List, Tuple, Optional
+ 
+ warnings.filterwarnings('ignore')
+ 
++# --- Example-level correctness switches ----------------------------------------
++# ENABLE_MARKET_ADJUSTMENT: the original script multiplied the model's price path
++# by a hand-tuned "market/sector/macro" factor clamped to 0.85–1.15. That silently
++# replaces the model output with a non-reproducible, non-attributable number, so it
++# is disabled by default. Enable only if you explicitly want the heuristic overlay.
++ENABLE_MARKET_ADJUSTMENT = False
++
++# ALLOW_SYNTHETIC_FALLBACK: when the real quote API fails the original script
++# fabricated OHLCV with a random walk. Such data looks plausible but has no market
++# meaning, so we fail loudly instead. Set to True only for UI smoke tests.
++ALLOW_SYNTHETIC_FALLBACK = False
++
+ # 添加项目路径以便导入自定义模块
+ sys.path.append("../")
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++from trade_calendar import get_trading_days
+ try:
+     from model import Kronos, KronosTokenizer, KronosPredictor
+ except ImportError:
+@@ -35,9 +49,13 @@ def ensure_output_directory(output_dir):
+     return output_dir
+ 
+ 
+-def fetch_real_stock_data(stock_code, period="daily", adjust="qfq"):
++def fetch_real_stock_data(stock_code, period="daily", adjust=""):
+     """
+     使用AKShare获取真实股票数据
++
++    `adjust=""` returns unadjusted prices. The pretrained model was fitted on raw
++    OHLC series; forward-adjusted (`qfq`) history removes ex-dividend gaps and shifts
++    the input distribution away from what the model saw during pretraining.
+     """
+     try:
+         print(f"📡 正在通过AKShare获取 {stock_code} 的真实股票数据...")
+@@ -92,19 +110,29 @@ def get_stock_data_with_retry_all_history(stock_code="600580", retry_count=2):
+     """
+     print(f"🔄 尝试获取股票 {stock_code} 的真实历史数据...")
+ 
+-    # 优先使用AKShare获取真实数据
+-    df = fetch_real_stock_data(stock_code, "daily", "qfq")
++    # 优先使用AKShare获取真实数据（不复权，与预训练口径一致）
++    df = fetch_real_stock_data(stock_code, "daily", "")
+ 
+     if df is not None:
+         return df
+-    else:
+-        print("⚠️ 真实数据获取失败，使用基于真实价格的模拟数据...")
++
++    if ALLOW_SYNTHETIC_FALLBACK:
++        print("⚠️ 真实数据获取失败，使用合成数据（仅用于界面测试，结果无市场含义）")
+         return create_realistic_fallback_data(stock_code)
+ 
++    raise RuntimeError(
++        f"无法获取 {stock_code} 的真实行情数据，且已禁用合成数据回退。"
++        "请检查网络/数据源，或在明确知道后果时将 ALLOW_SYNTHETIC_FALLBACK 设为 True。"
++    )
++
+ 
+ def create_realistic_fallback_data(stock_code="600580"):
+     """
+     基于真实价格的备用数据生成函数
++
++    WARNING: this produces a *synthetic random walk*, not market data. It exists
++    only so the UI can be exercised offline. Any prediction or accuracy computed
++    from these rows is meaningless. Callers must opt in via ALLOW_SYNTHETIC_FALLBACK.
+     """
+     # 基于真实市场价格的参考数据
+     real_stock_references = {
+@@ -122,10 +150,10 @@ def create_realistic_fallback_data(stock_code="600580"):
+         'range': (15.0, 25.0)
+     })
+ 
+-    # 生成最近1年的交易日数据
++    # 生成最近1年的交易日数据（使用真实交易日历，剔除节假日）
+     end_date = datetime.now()
+     start_date = end_date - timedelta(days=365)
+-    dates = pd.bdate_range(start=start_date, end=end_date, freq='B')
++    dates = get_trading_days(start_date, end_date)
+ 
+     # 生成基于真实价格的价格序列
+     np.random.seed(42)
+@@ -721,7 +749,10 @@ def enhance_prediction_with_market_factors(
+         market_analysis, sector_analysis, macro_analysis, fundamental_analysis
+     )
+ 
+-    print(f"📈 综合调整因子: {adjustment_factor:.4f}")
++    if ENABLE_MARKET_ADJUSTMENT:
++        print(f"📈 综合调整因子: {adjustment_factor:.4f}")
++    else:
++        print("📈 市场调整因子已禁用：输出为模型原始预测（未被主观因子缩放）")
+ 
+     # 应用调整到预测结果
+     enhanced_prediction = prediction_df.copy()
+@@ -757,7 +788,13 @@ def enhance_prediction_with_market_factors(
+ def calculate_enhanced_adjustment_factor(market_analysis, sector_analysis, macro_analysis, fundamental_analysis):
+     """
+     计算基于多维度市场因素的调整因子 - 更平衡的方法
++
++    Disabled unless ENABLE_MARKET_ADJUSTMENT is True: rescaling the model output by
++    a subjective heuristic makes the displayed series no longer a model prediction.
+     """
++    if not ENABLE_MARKET_ADJUSTMENT:
++        return 1.0
++
+     base_factor = 1.0
+     factors_log = []
+ 
+@@ -1195,8 +1232,8 @@ def run_comprehensive_kronos_prediction(stock_code, stock_name, data_dir, pred_d
+ 
+         # 6. 准备输入数据
+         print("步骤6: 准备输入数据...")
+-        x_df = df.loc[-lookback:, ['open', 'high', 'low', 'close', 'volume', 'amount']].reset_index(drop=True)
+-        x_timestamp = df.loc[-lookback:, 'timestamps'].reset_index(drop=True)
++        x_df = df.iloc[-lookback:][['open', 'high', 'low', 'close', 'volume', 'amount']].reset_index(drop=True)
++        x_timestamp = df['timestamps'].iloc[-lookback:].reset_index(drop=True)
+ 
+         # 生成未来日期
+         last_historical_date = df['timestamps'].iloc[-1]
+@@ -1226,7 +1263,7 @@ def run_comprehensive_kronos_prediction(stock_code, stock_name, data_dir, pred_d
+         # 8. 使用多维度市场因素增强预测
+         print("步骤8: 应用多维度市场因素增强预测...")
+         enhanced_pred_df, enhancement_info = enhance_prediction_with_market_factors(
+-            df.loc[-lookback:].reset_index(drop=True),
++            df.iloc[-lookback:].reset_index(drop=True),
+             pred_df,
+             stock_code,
+             market_analyzer
+@@ -1240,7 +1277,7 @@ def run_comprehensive_kronos_prediction(stock_code, stock_name, data_dir, pred_d
+ 
+         # 10. 可视化结果
+         print("步骤9: 生成综合版可视化图表...")
+-        historical_df = df.loc[-lookback:].reset_index(drop=True)
++        historical_df = df.iloc[-lookback:].reset_index(drop=True)
+         hist_prices, base_pred_prices = plot_comprehensive_prediction(
+             historical_df, pred_df, future_dates, stock_code, stock_name, output_dir, enhancement_info
+         )
+diff --git a/examples/prediction_new_GUI.py b/examples/prediction_new_GUI.py
+index 2eab618..d286a0d 100644
+--- a/examples/prediction_new_GUI.py
++++ b/examples/prediction_new_GUI.py
+@@ -20,8 +20,15 @@ import matplotlib.ticker as ticker
+ 
+ warnings.filterwarnings('ignore')
+ 
++# --- Example-level correctness switches (see prediction_new.py) ----------------
++ENABLE_MARKET_ADJUSTMENT = False  # do not rescale the model output by a heuristic
++ALLOW_SYNTHETIC_FALLBACK = False  # never fabricate OHLCV silently
++ENABLE_PREDICTION_SMOOTHING = False  # smoothing rewrites the model output
++
+ # 添加项目路径以便导入自定义模块
+ sys.path.append("../")
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++from trade_calendar import get_trading_days
+ try:
+     from model import Kronos, KronosTokenizer, KronosPredictor
+ except ImportError:
+@@ -337,9 +344,12 @@ def ensure_output_directory(output_dir):
+     return output_dir
+ 
+ 
+-def fetch_real_stock_data(stock_code, period="daily", adjust="qfq"):
++def fetch_real_stock_data(stock_code, period="daily", adjust=""):
+     """
+     使用AKShare获取真实股票数据
++
++    `adjust=""` keeps prices unadjusted, matching the raw OHLC series the model was
++    pretrained on. `qfq` removes ex-dividend gaps and shifts the input distribution.
+     """
+     try:
+         print(f"📡 正在通过AKShare获取 {stock_code} 的真实股票数据...")
+@@ -394,19 +404,28 @@ def get_stock_data_with_retry_all_history(stock_code="600580", retry_count=2):
+     """
+     print(f"🔄 尝试获取股票 {stock_code} 的真实历史数据...")
+ 
+-    # 优先使用AKShare获取真实数据
+-    df = fetch_real_stock_data(stock_code, "daily", "qfq")
++    # 优先使用AKShare获取真实数据（不复权，与预训练口径一致）
++    df = fetch_real_stock_data(stock_code, "daily", "")
+ 
+     if df is not None:
+         return df
+-    else:
+-        print("⚠️ 真实数据获取失败，使用基于真实价格的模拟数据...")
++
++    if ALLOW_SYNTHETIC_FALLBACK:
++        print("⚠️ 真实数据获取失败，使用合成数据（仅用于界面测试，结果无市场含义）")
+         return create_realistic_fallback_data(stock_code)
+ 
++    raise RuntimeError(
++        f"无法获取 {stock_code} 的真实行情数据，且已禁用合成数据回退。"
++        "请检查网络/数据源，或在明确知道后果时将 ALLOW_SYNTHETIC_FALLBACK 设为 True。"
++    )
++
+ 
+ def create_realistic_fallback_data(stock_code="600580"):
+     """
+     基于真实价格的备用数据生成函数
++
++    WARNING: synthetic random walk, not market data. Only for UI smoke tests; any
++    metric computed from these rows is meaningless.
+     """
+     # 基于真实市场价格的参考数据
+     real_stock_references = {
+@@ -427,7 +446,7 @@ def create_realistic_fallback_data(stock_code="600580"):
+     # 生成最近1年的交易日数据
+     end_date = datetime.now()
+     start_date = end_date - timedelta(days=365)
+-    dates = pd.bdate_range(start=start_date, end=end_date, freq='B')
++    dates = get_trading_days(start_date, end_date)
+ 
+     # 生成基于真实价格的价格序列
+     np.random.seed(42)
+@@ -997,7 +1016,14 @@ class EnhancedMarketFactorAnalyzer:
+ def smooth_prediction_results(prediction_df, historical_df, smooth_factor=0.3):
+     """
+     🎯 优化预测结果的平滑处理，避免剧烈波动
++
++    Disabled by default. A centred rolling mean rewrites each forecast point using
++    *later* forecast points, and the trend multiplier adds another hand-tuned
++    distortion, so the plotted series is no longer the model's output.
+     """
++    if not ENABLE_PREDICTION_SMOOTHING:
++        return prediction_df
++
+     print("🔄 应用预测结果平滑处理...")
+ 
+     smoothed_df = prediction_df.copy()
+@@ -1011,10 +1037,10 @@ def smooth_prediction_results(prediction_df, historical_df, smooth_factor=0.3):
+         if col in smoothed_df.columns:
+             original_values = smoothed_df[col].values
+ 
+-            # 应用移动平均平滑
++            # 因果平滑：只使用当前及更早的预测点，不使用后续点
+             window_size = max(3, min(7, len(original_values) // 5))
+             smoothed_values = pd.Series(original_values).rolling(
+-                window=window_size, center=True, min_periods=1
++                window=window_size, center=False, min_periods=1
+             ).mean()
+ 
+             # 结合历史趋势进行微调
+@@ -1027,8 +1053,8 @@ def smooth_prediction_results(prediction_df, historical_df, smooth_factor=0.3):
+         hist_volume_mean = historical_df['volume'].tail(20).mean()
+         current_volume = smoothed_df['volume'].values
+ 
+-        # 保持成交量在合理范围内
+-        volume_factor = 0.8 + 0.4 * np.random.random(len(current_volume))
++        # 保持成交量在合理范围内（确定性缩放，不使用随机因子）
++        volume_factor = 1.0
+         adjusted_volume = current_volume * volume_factor
+ 
+         # 确保成交量不会异常波动
+@@ -1094,8 +1120,11 @@ def apply_post_holiday_adjustment(prediction_df, future_dates, holiday_periods):
+         if post_holiday_indices:
+             for col in ['close', 'open', 'high', 'low']:
+                 if col in adjusted_df.columns:
++                    col_pos = adjusted_df.columns.get_loc(col)
+                     for idx in post_holiday_indices:
+-                        adjusted_df.iloc[idx][col] = adjusted_df.iloc[idx][col] * (1 + effect_strength)
++                        # Positional assignment; `df.iloc[idx][col] = ...` writes to a
++                        # temporary Series and never reaches the DataFrame.
++                        adjusted_df.iloc[idx, col_pos] = adjusted_df.iloc[idx, col_pos] * (1 + effect_strength)
+ 
+     print("✅ 节后调整完成")
+     return adjusted_df
+@@ -1125,10 +1154,13 @@ def validate_prediction_results(historical_df, prediction_df, max_price_change=0
+ 
+                 # 如果预测价格超出合理范围，进行修正
+                 if abs(predicted_price - current_price) > max_allowed_change:
+-                    # 基于历史波动率进行修正
+-                    correction_factor = 0.8 + 0.4 * np.random.random()
+-                    corrected_price = current_price * (1 + (predicted_price / current_price - 1) * correction_factor)
+-                    validated_df.iloc[i][col] = corrected_price
++                    # Deterministic clamp: the previous implementation multiplied by a
++                    # random 0.8–1.2 factor and wrote through a chained assignment
++                    # (`df.iloc[i][col] = ...`), which only mutated a temporary copy,
++                    # so the correction was both random and silently ineffective.
++                    direction = 1.0 if predicted_price > current_price else -1.0
++                    corrected_price = current_price + direction * max_allowed_change
++                    validated_df.iloc[i, validated_df.columns.get_loc(col)] = corrected_price
+ 
+                     print(f"⚠️  修正异常{col}价格: {predicted_price:.2f} -> {corrected_price:.2f}")
+ 
+@@ -1200,8 +1232,8 @@ def run_comprehensive_prediction_gui(stock_code, stock_name, data_dir, pred_days
+ 
+         # 6. 准备输入数据
+         update_progress("步骤6: 准备输入数据...")
+-        x_df = df.loc[-lookback:, ['open', 'high', 'low', 'close', 'volume', 'amount']].reset_index(drop=True)
+-        x_timestamp = df.loc[-lookback:, 'timestamps'].reset_index(drop=True)
++        x_df = df.iloc[-lookback:][['open', 'high', 'low', 'close', 'volume', 'amount']].reset_index(drop=True)
++        x_timestamp = df['timestamps'].iloc[-lookback:].reset_index(drop=True)
+ 
+         # 生成未来日期 - 🎯 修复：只生成交易日
+         last_historical_date = df['timestamps'].iloc[-1]
+@@ -1233,7 +1265,7 @@ def run_comprehensive_prediction_gui(stock_code, stock_name, data_dir, pred_days
+ 
+         # 🎯 新增：对基础预测进行合理性检查
+         update_progress("步骤7.2: 验证预测结果合理性...")
+-        historical_df_for_validation = df.loc[-lookback:].reset_index(drop=True)
++        historical_df_for_validation = df.iloc[-lookback:].reset_index(drop=True)
+         validated_pred_df = validate_prediction_results(historical_df_for_validation, pred_df)
+ 
+         # 🎯 新增：对基础预测进行平滑处理
+@@ -1255,7 +1287,7 @@ def run_comprehensive_prediction_gui(stock_code, stock_name, data_dir, pred_days
+         # 8. 使用多维度市场因素增强预测
+         update_progress("步骤8: 应用多维度市场因素增强预测...")
+         enhanced_pred_df, enhancement_info = enhance_prediction_with_market_factors(
+-            df.loc[-lookback:].reset_index(drop=True),
++            df.iloc[-lookback:].reset_index(drop=True),
+             adjusted_pred_df,  # 使用平滑调整后的预测结果
+             stock_code,
+             market_analyzer
+@@ -1270,7 +1302,7 @@ def run_comprehensive_prediction_gui(stock_code, stock_name, data_dir, pred_days
+ 
+         # 10. 生成预测图表
+         update_progress("步骤10: 生成预测图表...")
+-        historical_df = df.loc[-lookback:].reset_index(drop=True)
++        historical_df = df.iloc[-lookback:].reset_index(drop=True)
+         chart_path = plot_optimized_prediction_gui(
+             historical_df, adjusted_pred_df, enhanced_pred_df, future_dates,
+             stock_code, stock_name, output_dir, enhancement_info
+@@ -1341,7 +1373,10 @@ def enhance_prediction_with_market_factors(historical_df, prediction_df, stock_c
+         market_analysis, sector_analysis, macro_analysis, fundamental_analysis
+     )
+ 
+-    print(f"📈 综合调整因子: {adjustment_factor:.4f}")
++    if ENABLE_MARKET_ADJUSTMENT:
++        print(f"📈 综合调整因子: {adjustment_factor:.4f}")
++    else:
++        print("📈 市场调整因子已禁用：输出为模型原始预测（未被主观因子缩放）")
+ 
+     # 应用调整到预测结果
+     enhanced_prediction = prediction_df.copy()
+@@ -1369,7 +1404,13 @@ def enhance_prediction_with_market_factors(historical_df, prediction_df, stock_c
+ def calculate_enhanced_adjustment_factor(market_analysis, sector_analysis, macro_analysis, fundamental_analysis):
+     """
+     计算基于多维度市场因素的调整因子
++
++    Returns 1.0 unless ENABLE_MARKET_ADJUSTMENT is True: rescaling the model output
++    by a subjective heuristic turns the chart into a hand-tuned forecast.
+     """
++    if not ENABLE_MARKET_ADJUSTMENT:
++        return 1.0
++
+     base_factor = 1.0
+ 
+     # 1. 大盘趋势影响 (权重25%)
+diff --git a/examples/trade_calendar.py b/examples/trade_calendar.py
+new file mode 100644
+index 0000000..0ede53e
+--- /dev/null
++++ b/examples/trade_calendar.py
+@@ -0,0 +1,80 @@
++"""Trading-calendar helpers shared by the example scripts.
++
++``pd.bdate_range`` enumerates Monday–Friday business days, which includes exchange
++holidays. Feeding those dates to the model mis-aligns every calendar feature
++(``weekday`` / ``day`` / ``month``) of the forecast horizon.
++
++These helpers use the A-share trading calendar when ``akshare`` is available and
++otherwise degrade to business days with an explicit warning, so the fallback is
++visible instead of silent.
++"""
++
++from __future__ import annotations
++
++import warnings
++
++import pandas as pd
++
++
++def _akshare_calendar():
++    """Return the A-share trading calendar as a normalised DatetimeIndex, or None."""
++    try:
++        import akshare as ak
++    except Exception:
++        return None
++
++    try:
++        df = ak.tool_trade_date_hist_sina()
++    except Exception:
++        return None
++
++    if df is None or len(df) == 0:
++        return None
++
++    column = "trade_date" if "trade_date" in df.columns else df.columns[0]
++    try:
++        return pd.DatetimeIndex(pd.to_datetime(df[column])).normalize()
++    except Exception:
++        return None
++
++
++def get_trading_days(start, end):
++    """Trading days within ``[start, end]``."""
++    start = pd.Timestamp(start).normalize()
++    end = pd.Timestamp(end).normalize()
++
++    calendar = _akshare_calendar()
++    if calendar is not None:
++        days = calendar[(calendar >= start) & (calendar <= end)]
++        if len(days) > 0:
++            return pd.DatetimeIndex(days)
++
++    warnings.warn(
++        "akshare trading calendar unavailable; falling back to pd.bdate_range. "
++        "Exchange holidays are NOT excluded, so calendar features may be shifted.",
++        RuntimeWarning,
++    )
++    return pd.bdate_range(start=start, end=end, freq="B")
++
++
++def next_trading_days(last_date, periods):
++    """The next ``periods`` trading days strictly after ``last_date``."""
++    last = pd.Timestamp(last_date).normalize()
++    periods = int(periods)
++
++    calendar = _akshare_calendar()
++    if calendar is not None:
++        future = calendar[calendar > last]
++        if len(future) >= periods:
++            return pd.DatetimeIndex(future[:periods])
++        warnings.warn(
++            f"trading calendar only covers {len(future)} of {periods} requested days",
++            RuntimeWarning,
++        )
++
++    warnings.warn(
++        "akshare trading calendar unavailable; falling back to pd.bdate_range. "
++        "Exchange holidays are NOT excluded, so calendar features may be shifted.",
++        RuntimeWarning,
++    )
++    return pd.bdate_range(start=last + pd.Timedelta(days=1), periods=periods, freq="B")
+diff --git a/examples/yuce/historical_backtest.py b/examples/yuce/historical_backtest.py
+index 72bb534..f9238bc 100644
+--- a/examples/yuce/historical_backtest.py
++++ b/examples/yuce/historical_backtest.py
+@@ -3,6 +3,7 @@ import pandas as pd
+ import numpy as np
+ import matplotlib.pyplot as plt
+ import os
++import sys
+ from datetime import datetime, timedelta
+ import warnings
+ 
+@@ -12,15 +13,28 @@ warnings.filterwarnings('ignore')
+ plt.rcParams['font.sans-serif'] = ['SimHei']
+ plt.rcParams['axes.unicode_minus'] = False
+ 
++sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
++try:
++    from model import Kronos, KronosTokenizer, KronosPredictor
++    MODEL_IMPORT_OK = True
++except ImportError:
++    MODEL_IMPORT_OK = False
++
+ 
+ class HistoricalBacktester:
+     """
+     历史回测类：用历史数据验证模型预测效果
+     """
+ 
+-    def __init__(self, data_dir, initial_capital=100000):
++    def __init__(self, data_dir, initial_capital=100000, predictor=None, max_context=512,
++                 T=0.6, top_p=0.9, sample_count=1):
+         self.data_dir = data_dir
+         self.initial_capital = initial_capital
++        self.predictor = predictor
++        self.max_context = max_context
++        self.T = T
++        self.top_p = top_p
++        self.sample_count = sample_count
+ 
+     def load_historical_data(self, stock_code):
+         """加载历史数据"""
+@@ -56,21 +70,22 @@ class HistoricalBacktester:
+ 
+     def simulate_model_prediction(self, df, lookback_days=60, pred_days=30):
+         """
+-        模拟模型预测：使用历史数据进行"预测"，然后与实际结果对比
++        使用 Kronos 模型对每个历史窗口做真实预测，并与随后的真实行情对比。
++
++        Note: this used to call a random-walk placeholder, so the "backtest" measured
++        a synthetic process rather than the model. It now requires a real predictor.
+         """
+         results = []
+ 
+-        # 从数据中选取多个时间点进行"预测"
++        # 从数据中选取多个时间点进行滚动预测
+         test_points = range(lookback_days, len(df) - pred_days, pred_days)
+ 
+         for start_idx in test_points:
+-            # 模拟预测：使用前lookback_days天数据"预测"后pred_days天
+             historical_data = df.iloc[start_idx - lookback_days:start_idx]
+             actual_future = df.iloc[start_idx:start_idx + pred_days]
+ 
+-            # 简单的预测策略（这里应该替换为您的实际模型预测）
+-            # 这里使用移动平均作为示例预测
+-            pred_close = self.simple_prediction(historical_data, pred_days)
++            pred_close = self.model_predict(historical_data, actual_future.index)
++            last_close = float(historical_data['close'].iloc[-1])
+ 
+             # 记录结果
+             for i in range(min(len(pred_close), len(actual_future))):
+@@ -78,40 +93,85 @@ class HistoricalBacktester:
+                     'date': actual_future.index[i],
+                     'actual_close': actual_future['close'].iloc[i],
+                     'predicted_close': pred_close[i],
++                    'last_close': last_close,
+                     'lookback_start': historical_data.index[0],
+                     'prediction_date': historical_data.index[-1]
+                 })
+ 
+-        return pd.DataFrame(results)
+-
+-    def simple_prediction(self, historical_data, pred_days):
+-        """简单的预测方法（示例）"""
+-        # 使用移动平均 + 随机波动作为预测
++        return pd.DataFrame(results).set_index('date')
++
++    def model_predict(self, historical_data, future_dates):
++        """Run Kronos inference over one history window."""
++        if self.predictor is None:
++            raise RuntimeError(
++                "没有可用的 Kronos predictor。该脚本衡量的是模型表现，"
++                "请传入 predictor=KronosPredictor(model, tokenizer)，"
++                "而不要使用随机游走占位预测。"
++            )
++
++        feature_cols = [c for c in ['open', 'high', 'low', 'close', 'volume', 'amount']
++                        if c in historical_data.columns]
++        x_df = historical_data[feature_cols].reset_index(drop=True)
++        x_timestamp = pd.Series(pd.DatetimeIndex(historical_data.index))
++        y_timestamp = pd.Series(pd.DatetimeIndex(future_dates))
++
++        pred_df = self.predictor.predict(
++            df=x_df,
++            x_timestamp=x_timestamp,
++            y_timestamp=y_timestamp,
++            pred_len=len(y_timestamp),
++            T=self.T,
++            top_k=0,
++            top_p=self.top_p,
++            sample_count=self.sample_count,
++            verbose=False,
++        )
++        return pred_df['close'].to_numpy()
++
++    @staticmethod
++    def random_walk_baseline(historical_data, pred_days, seed=0):
++        """Explicit random-walk baseline, kept only for side-by-side comparison.
++
++        Not a model prediction; any metric computed from it must be labelled as a
++        baseline rather than as Kronos performance.
++        """
++        rng = np.random.default_rng(seed)
+         last_price = historical_data['close'].iloc[-1]
+         avg_volatility = historical_data['close'].pct_change().std()
++        if not np.isfinite(avg_volatility) or avg_volatility <= 0:
++            avg_volatility = 0.01
+ 
+-        predictions = []
++        prices = []
+         current_price = last_price
+-
+         for _ in range(pred_days):
+-            # 模拟价格变化（正态分布）
+-            change = np.random.normal(0, avg_volatility)
+-            current_price = current_price * (1 + change)
+-            predictions.append(current_price)
+-
+-        return predictions
++            current_price = current_price * (1 + rng.normal(0, avg_volatility))
++            prices.append(current_price)
++        return prices
+ 
+     def calculate_prediction_accuracy(self, results_df):
+-        """计算预测准确率"""
++        """计算预测准确率
++
++        The original "预测准确率" was `abs_error_pct < 5%`, which overstates accuracy
++        for a 30-day horizon and conflates magnitude error with directional skill.
++        Both are reported separately here.
++        """
+         results_df['error'] = results_df['predicted_close'] - results_df['actual_close']
+         results_df['error_pct'] = results_df['error'] / results_df['actual_close']
+         results_df['abs_error_pct'] = abs(results_df['error_pct'])
+ 
++        # 方向判断：相对“预测时点已知的最后一个收盘价”，而非跨窗口 diff
++        if 'last_close' in results_df.columns:
++            pred_dir = np.sign(results_df['predicted_close'] - results_df['last_close'])
++            actual_dir = np.sign(results_df['actual_close'] - results_df['last_close'])
++        else:
++            pred_dir = np.sign(results_df['predicted_close'].diff())
++            actual_dir = np.sign(results_df['actual_close'].diff())
++
+         accuracy_metrics = {
+-            '平均绝对误差率': results_df['abs_error_pct'].mean(),
+-            '预测准确率': (results_df['abs_error_pct'] < 0.05).mean(),  # 误差小于5%算准确
+-            '方向准确率': (np.sign(results_df['predicted_close'].diff()) ==
+-                           np.sign(results_df['actual_close'].diff())).mean(),
++            '平均绝对误差率(MAPE)': results_df['abs_error_pct'].mean(),
++            '平均绝对误差(MAE)': results_df['error'].abs().mean(),
++            '命中率(误差<5%)': (results_df['abs_error_pct'] < 0.05).mean(),
++            '方向准确率': float((pred_dir == actual_dir).mean()),
+             '相关系数': results_df['predicted_close'].corr(results_df['actual_close'])
+         }
+ 
+@@ -333,17 +393,33 @@ class HistoricalBacktester:
+             return None, None, None
+ 
+ 
++def build_predictor(device="cpu", max_context=512):
++    """Load the published Kronos weights for a real backtest."""
++    if not MODEL_IMPORT_OK:
++        raise RuntimeError(
++            "无法导入 Kronos 模型（model 包）。请在仓库根目录下运行，或检查依赖安装。"
++        )
++    tokenizer = KronosTokenizer.from_pretrained("NeoQuasar/Kronos-Tokenizer-base")
++    model = Kronos.from_pretrained("NeoQuasar/Kronos-base")
++    return KronosPredictor(model, tokenizer, device=device, max_context=max_context)
++
++
+ def main():
+     """主函数"""
+-    # 配置参数
++    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++
++    # 配置参数（改为仓库内相对路径，避免硬编码作者本地目录）
+     BACKTEST_CONFIG = {
+         "stock_code": "300418",
+-        "data_dir": r"D:\lianghuajiaoyi\Kronos\examples\data",
+-        "output_dir": r"D:\lianghuajiaoyi\Kronos\examples\historical_backtest",
++        "data_dir": os.path.join(repo_root, "data"),
++        "output_dir": os.path.join(os.path.dirname(os.path.abspath(__file__)), "historical_backtest"),
+         "initial_capital": 100000,
+         "lookback_days": 60,  # 使用60天历史数据
+         "pred_days": 30,  # 预测30天
+-        "threshold": 0.03  # 3%的交易阈值
++        "threshold": 0.03,  # 3%的交易阈值
++        "device": "cpu",
++        "model_id": "NeoQuasar/Kronos-base",
++        "tokenizer_id": "NeoQuasar/Kronos-Tokenizer-base",
+     }
+ 
+     print("🤖 Kronos模型历史回测系统")
+@@ -354,10 +430,14 @@ def main():
+     print(f"初始资金: {BACKTEST_CONFIG['initial_capital']:,.0f}元")
+     print()
+ 
+-    # 创建回测器并运行
++    # 创建回测器并运行（必须使用真实模型，否则无法衡量模型表现）
++    print("🔄 加载 Kronos 模型...")
++    predictor = build_predictor(device=BACKTEST_CONFIG["device"])
++
+     backtester = HistoricalBacktester(
+         data_dir=BACKTEST_CONFIG["data_dir"],
+-        initial_capital=BACKTEST_CONFIG["initial_capital"]
++        initial_capital=BACKTEST_CONFIG["initial_capital"],
++        predictor=predictor
+     )
+ 
+     accuracy, performance, results = backtester.run_complete_backtest(
+diff --git a/finetune/qlib_test.py b/finetune/qlib_test.py
+index 0ba7f7a..10af547 100644
+--- a/finetune/qlib_test.py
++++ b/finetune/qlib_test.py
+@@ -43,10 +43,17 @@ class QlibTestDataset(Dataset):
+         self.config = config
+         self.window_size = config.lookback_window + config.predict_window
+         self.symbols = list(self.data.keys())
+-        self.feature_list = config.feature_list
++        self.feature_list = list(config.feature_list)
+         self.time_feature_list = config.time_feature_list
+         self.indices = []
+ 
++        # The tokenizer has d_in=6 and downstream code indexes `close` explicitly;
++        # fail loudly instead of silently training on a reordered feature vector.
++        if len(self.feature_list) != 6:
++            raise ValueError(f"feature_list must contain exactly 6 fields, got {self.feature_list}")
++        if 'close' not in self.feature_list:
++            raise ValueError(f"feature_list must contain 'close', got {self.feature_list}")
++
+         print("Preprocessing and building indices for test dataset...")
+         for symbol in self.symbols:
+             df = self.data[symbol].reset_index()
+@@ -86,7 +93,17 @@ class QlibTestDataset(Dataset):
+         x = (x - x_mean) / (x_std + 1e-5)
+         x = np.clip(x, -self.config.clip, self.config.clip)
+ 
+-        return torch.from_numpy(x), torch.from_numpy(x_stamp), torch.from_numpy(y_stamp), symbol, timestamp
++        # Return the normalisation statistics as well: without them the caller can
++        # only ever produce z-space signals (see generate_predictions).
++        return (
++            torch.from_numpy(x),
++            torch.from_numpy(x_stamp),
++            torch.from_numpy(y_stamp),
++            torch.from_numpy(x_mean.astype(np.float32)),
++            torch.from_numpy(x_std.astype(np.float32)),
++            symbol,
++            timestamp,
++        )
+ 
+ 
+ # =================================================================================
+@@ -225,15 +242,17 @@ def collate_fn_for_inference(batch):
+         A single tuple containing the batched data.
+     """
+     # Unzip the list of samples into separate lists for each data type
+-    x, x_stamp, y_stamp, symbols, timestamps = zip(*batch)
++    x, x_stamp, y_stamp, x_mean, x_std, symbols, timestamps = zip(*batch)
+ 
+     # Stack the tensors to create a batch
+     x_batch = torch.stack(x, dim=0)
+     x_stamp_batch = torch.stack(x_stamp, dim=0)
+     y_stamp_batch = torch.stack(y_stamp, dim=0)
++    x_mean_batch = torch.stack(x_mean, dim=0)
++    x_std_batch = torch.stack(x_std, dim=0)
+ 
+     # Return the strings and timestamps as lists
+-    return x_batch, x_stamp_batch, y_stamp_batch, list(symbols), list(timestamps)
++    return x_batch, x_stamp_batch, y_stamp_batch, x_mean_batch, x_std_batch, list(symbols), list(timestamps)
+ 
+ 
+ def generate_predictions(config: dict, test_data: dict) -> dict[str, pd.DataFrame]:
+@@ -262,8 +281,9 @@ def generate_predictions(config: dict, test_data: dict) -> dict[str, pd.DataFram
+     )
+ 
+     results = defaultdict(list)
++    close_idx = dataset.feature_list.index('close')
+     with torch.no_grad():
+-        for x, x_stamp, y_stamp, symbols, timestamps in tqdm(loader, desc="Inference"):
++        for x, x_stamp, y_stamp, x_mean, x_std, symbols, timestamps in tqdm(loader, desc="Inference"):
+             preds = auto_regressive_inference(
+                 tokenizer, model, x.to(device), x_stamp.to(device), y_stamp.to(device),
+                 max_context=config['max_context'], pred_len=config['pred_len'], clip=config['clip'],
+@@ -272,13 +292,23 @@ def generate_predictions(config: dict, test_data: dict) -> dict[str, pd.DataFram
+             # You can try commenting on this line to keep the history data
+             preds = preds[:, -config['pred_len']:, :]
+ 
+-            # The 'close' price is at index 3 in `feature_list`
+-            last_day_close = x[:, -1, 3].numpy()
++            # De-normalise before building the signal. Earlier the z-scored
++            # prediction was differenced against a z-scored last close, so the
++            # "signal" stayed in z space and was scaled by each symbol's own
++            # volatility, making cross-sectional ranking meaningless.
++            mean_close = x_mean[:, close_idx].numpy()
++            std_close = x_std[:, close_idx].numpy()
++            last_close_z = x[:, -1, close_idx].numpy()
++            last_close = last_close_z * (std_close + 1e-5) + mean_close
++            pred_close = preds[:, :, close_idx] * (std_close[:, None] + 1e-5) + mean_close[:, None]
++
++            # Paper eq. (11): r_hat = p_hat_{t+H} / p_t - 1, a real return.
++            rets = pred_close / np.maximum(last_close[:, None], 1e-8) - 1.0
+             signals = {
+-                'last': preds[:, -1, 3] - last_day_close,
+-                'mean': np.mean(preds[:, :, 3], axis=1) - last_day_close,
+-                'max': np.max(preds[:, :, 3], axis=1) - last_day_close,
+-                'min': np.min(preds[:, :, 3], axis=1) - last_day_close,
++                'last': rets[:, -1],
++                'mean': np.mean(rets, axis=1),
++                'max': np.max(rets, axis=1),
++                'min': np.min(rets, axis=1),
+             }
+ 
+             for i in range(len(symbols)):
+diff --git a/finetune_csv/finetune_base_model.py b/finetune_csv/finetune_base_model.py
+index d21c22d..0b64ff4 100644
+--- a/finetune_csv/finetune_base_model.py
++++ b/finetune_csv/finetune_base_model.py
+@@ -24,6 +24,12 @@ from config_loader import CustomFinetuneConfig
+ 
+ class CustomKlineDataset(Dataset):
+     
++    # Canonical feature order required by the pretrained tokenizer (d_in = 6).
++    # Downstream code and the tokenizer both assume `close` sits at index 3, so the
++    # order is asserted rather than silently inherited from whatever the CSV has.
++    FEATURE_LIST = ['open', 'high', 'low', 'close', 'volume', 'amount']
++    CLOSE_INDEX = FEATURE_LIST.index('close')
++
+     def __init__(self, data_path, data_type='train', lookback_window=90, predict_window=10, 
+                  clip=5.0, seed=100, train_ratio=0.7, val_ratio=0.15, test_ratio=0.15):
+         self.data_path = data_path
+@@ -37,7 +43,8 @@ class CustomKlineDataset(Dataset):
+         self.val_ratio = val_ratio
+         self.test_ratio = test_ratio
+         
+-        self.feature_list = ['open', 'high', 'low', 'close', 'volume', 'amount']
++        self.feature_list = list(self.FEATURE_LIST)
++        assert self.feature_list[self.CLOSE_INDEX] == 'close', "close must stay at index 3"
+         self.time_feature_list = ['minute', 'hour', 'weekday', 'day', 'month']
+         
+         self.py_rng = random.Random(seed)
+@@ -51,7 +58,16 @@ class CustomKlineDataset(Dataset):
+     
+     def _load_and_preprocess_data(self):
+         df = pd.read_csv(self.data_path)
+-        
++
++        required = ['timestamps'] + self.feature_list
++        missing = [c for c in required if c not in df.columns]
++        if missing:
++            raise ValueError(
++                f"{self.data_path} is missing required columns {missing}. "
++                f"Expected feature order: {self.feature_list} "
++                "(the pretrained tokenizer has d_in=6 and assumes close at index 3)."
++            )
++
+         df['timestamps'] = pd.to_datetime(df['timestamps'])
+         df = df.sort_values('timestamps').reset_index(drop=True)
+         
+@@ -122,7 +138,14 @@ class CustomKlineDataset(Dataset):
+         x = window_data[self.feature_list].values.astype(np.float32)
+         x_stamp = window_data[self.time_feature_list].values.astype(np.float32)
+         
+-        x_mean, x_std = np.mean(x, axis=0), np.std(x, axis=0)
++        # Normalisation statistics must be computed on the LOOKBACK CONTEXT ONLY.
++        # `self.window` spans lookback + predict + 1 rows and therefore contains the
++        # prediction target. Taking mean/std over the whole window leaked the future
++        # level/volatility of the target interval into every sample; because the
++        # validation set is built from the same class, it also contaminated val loss
++        # and best-checkpoint selection.
++        past = x[:self.lookback_window]
++        x_mean, x_std = np.mean(past, axis=0), np.std(past, axis=0)
+         x = (x - x_mean) / (x_std + 1e-5)
+         x = np.clip(x, -self.clip, self.clip)
+         
+diff --git a/model/kronos.py b/model/kronos.py
+index ce4494e..0cf33a4 100644
+--- a/model/kronos.py
++++ b/model/kronos.py
+@@ -349,9 +349,10 @@ def top_k_top_p_filtering(
+         # Remove all tokens with a probability less than the last token of the top-k
+         indices_to_remove = logits < torch.topk(logits, top_k)[0][..., -1, None]
+         logits[indices_to_remove] = filter_value
+-        return logits
++        # NOTE: do NOT return here. Previously an early `return` short-circuited the
++        # nucleus branch below, so `top_p` was silently ignored whenever `top_k > 0`.
+ 
+-    if top_p < 1.0:
++    if top_p < 1.0 and top_p > 0.0:
+         sorted_logits, sorted_indices = torch.sort(logits, descending=True)
+         cumulative_probs = torch.cumsum(F.softmax(sorted_logits, dim=-1), dim=-1)
+ 
+@@ -367,14 +368,16 @@ def top_k_top_p_filtering(
+         # scatter sorted tensors to original indexing
+         indices_to_remove = sorted_indices_to_remove.scatter(1, sorted_indices, sorted_indices_to_remove)
+         logits[indices_to_remove] = filter_value
+-        return logits
++
++    return logits
+ 
+ 
+ def sample_from_logits(logits, temperature=1.0, top_k=None, top_p=None, sample_logits=True):
++    if temperature is None or temperature <= 0:
++        raise ValueError(f"temperature must be > 0, got {temperature}")
+     logits = logits / temperature
+-    if top_k is not None or top_p is not None:
+-        if top_k > 0 or top_p < 1.0:
+-            logits = top_k_top_p_filtering(logits, top_k=top_k, top_p=top_p)
++    if (top_k is not None and top_k > 0) or (top_p is not None and 0 < top_p < 1.0):
++        logits = top_k_top_p_filtering(logits, top_k=top_k or 0, top_p=1.0 if top_p is None else top_p)
+ 
+     probs = F.softmax(logits, dim=-1)
+ 
+@@ -470,6 +473,16 @@ def auto_regressive_inference(tokenizer, model, x, x_stamp, y_stamp, max_context
+ 
+ 
+ def calc_time_stamps(x_timestamp):
++    """Build calendar features from timestamps.
++
++    Accepts ``pd.Series``, ``pd.DatetimeIndex``, or any array-like of datetimes.
++    The public docstrings of ``predict``/``predict_batch`` advertise
++    ``pd.DatetimeIndex`` as a valid input, so normalise it here instead of
++    raising ``AttributeError`` on the ``.dt`` accessor.
++    """
++    if not isinstance(x_timestamp, pd.Series):
++        x_timestamp = pd.Series(pd.to_datetime(x_timestamp))
++
+     time_df = pd.DataFrame()
+     time_df['minute'] = x_timestamp.dt.minute
+     time_df['hour'] = x_timestamp.dt.hour
+@@ -502,8 +515,89 @@ class KronosPredictor:
+         
+         self.device = device
+ 
+-        self.tokenizer = self.tokenizer.to(self.device)
+-        self.model = self.model.to(self.device)
++        # Inference-only wrapper: dropout must be disabled. `nn.Module` defaults to
++        # training=True, so without `.eval()` the 0.2 ffn/resid dropout stayed active
++        # during inference (non-reproducible, noisy predictions). It also left
++        # `self.training == True`, which used to switch the cross-attention to a
++        # causal mask that is invalid for single-step decoding (see module.py).
++        self.tokenizer = self.tokenizer.to(self.device).eval()
++        self.model = self.model.to(self.device).eval()
++
++    # Inference hyper-parameters as reported in the paper (Table 6, forecasting task:
++    # T=0.6, top-p=0.90, N=10). The public API historically defaulted to T=1.0 /
++    # sample_count=1, which is *not* the configuration the paper evaluates.
++    PAPER_INFERENCE_CONFIG = {"T": 0.6, "top_p": 0.90, "sample_count": 10}
++
++    def _prepare_frame(self, df):
++        """Validate columns and fill only the *missing* optional channels.
++
++        The tokenizer is fixed at ``d_in=6`` (open/high/low/close/volume/amount) and
++        the paper (Appendix B) treats a zero-filled volume/amount as an in-distribution
++        input, so a missing ``volume`` is zero-filled. A real ``amount`` supplied by
++        the caller must never be overwritten just because ``volume`` is absent.
++        """
++        if not isinstance(df, pd.DataFrame):
++            raise ValueError("Input must be a pandas DataFrame.")
++        if not all(col in df.columns for col in self.price_cols):
++            raise ValueError(f"Price columns {self.price_cols} not found in DataFrame.")
++
++        df = df.copy()
++        if self.vol_col not in df.columns:
++            df[self.vol_col] = 0.0
++        if self.amt_vol not in df.columns:
++            df[self.amt_vol] = df[self.vol_col] * df[self.price_cols].mean(axis=1)
++
++        feat_cols = self.price_cols + [self.vol_col, self.amt_vol]
++        if df[feat_cols].isnull().values.any():
++            raise ValueError("Input DataFrame contains NaN values in price or volume columns.")
++        return df
++
++    @staticmethod
++    def _as_series(ts, name="timestamp"):
++        """Normalise Series / DatetimeIndex / array-like into a reset Series."""
++        if isinstance(ts, pd.Series):
++            return ts.reset_index(drop=True)
++        if isinstance(ts, pd.DatetimeIndex):
++            return pd.Series(ts)
++        return pd.Series(pd.to_datetime(ts), name=name)
++
++    def _align_context(self, df, x_timestamp):
++        """Trim to the last ``max_context`` rows.
++
++        The model only ever attends to ``max_context`` steps, so the normalisation
++        statistics (μ/σ) must be computed on exactly the rows that are fed in.
++        Computing them over a longer frame both dilutes the statistics and, if that
++        frame contains the prediction target, turns z-scoring into a look-ahead
++        operation.
++        """
++        x_timestamp = self._as_series(x_timestamp, "x_timestamp")
++        if len(df) != len(x_timestamp):
++            raise ValueError(
++                f"df has {len(df)} rows but x_timestamp has {len(x_timestamp)} entries."
++            )
++        if len(df) > self.max_context:
++            df = df.iloc[-self.max_context:]
++            x_timestamp = x_timestamp.iloc[-self.max_context:]
++        return df.reset_index(drop=True), x_timestamp.reset_index(drop=True)
++
++    @staticmethod
++    def _check_history_boundary(x_timestamp, y_timestamp):
++        """Reject inputs whose history already overlaps the forecast range.
++
++        Makes the "Z-score look-ahead" condition unreachable through the public API:
++        if the last history timestamp is after the first forecast timestamp, the
++        caller has passed data that was not available at prediction time.
++        """
++        if len(x_timestamp) == 0 or len(y_timestamp) == 0:
++            return
++        last_hist = pd.Timestamp(x_timestamp.iloc[-1])
++        first_future = pd.Timestamp(y_timestamp.iloc[0])
++        if last_hist > first_future:
++            raise ValueError(
++                "Input history overlaps the forecast range: last x_timestamp "
++                f"({last_hist}) is after first y_timestamp ({first_future}). "
++                "Pass only information available at prediction time."
++            )
+ 
+     def generate(self, x, x_stamp, y_stamp, pred_len, T, top_k, top_p, sample_count, verbose):
+ 
+@@ -516,23 +610,32 @@ class KronosPredictor:
+         preds = preds[:, -pred_len:, :]
+         return preds
+ 
+-    def predict(self, df, x_timestamp, y_timestamp, pred_len, T=1.0, top_k=0, top_p=0.9, sample_count=1, verbose=True):
+-
+-        if not isinstance(df, pd.DataFrame):
+-            raise ValueError("Input must be a pandas DataFrame.")
+-
+-        if not all(col in df.columns for col in self.price_cols):
+-            raise ValueError(f"Price columns {self.price_cols} not found in DataFrame.")
++    def predict(self, df, x_timestamp, y_timestamp, pred_len, T=0.6, top_k=0, top_p=0.9, sample_count=1, verbose=True):
++        """Predict ``pred_len`` future steps from a historical window.
+ 
+-        df = df.copy()
+-        if self.vol_col not in df.columns:
+-            df[self.vol_col] = 0.0  # Fill missing volume with zeros
+-            df[self.amt_vol] = 0.0  # Fill missing amount with zeros
+-        if self.amt_vol not in df.columns and self.vol_col in df.columns:
+-            df[self.amt_vol] = df[self.vol_col] * df[self.price_cols].mean(axis=1)
++        Args:
++            df: historical OHLC(V, amount) DataFrame. Only rows that fit inside
++                ``max_context`` are used; the most recent rows win.
++            x_timestamp: history timestamps (Series, DatetimeIndex or array-like).
++            y_timestamp: future timestamps, length ``pred_len``.
++            pred_len: number of steps to forecast.
++            T: sampling temperature. Defaults to the paper's 0.6 (Table 6).
++            top_k: top-k filter, 0 disables it.
++            top_p: nucleus threshold, 1.0 disables it.
++            sample_count: parallel samples averaged internally. The paper reports
++                N=10; see ``PAPER_INFERENCE_CONFIG``. Kept at 1 by default because it
++                multiplies inference cost linearly.
++            verbose: show the autoregressive progress bar.
++        """
++        df = self._prepare_frame(df)
++        df, x_timestamp = self._align_context(df, x_timestamp)
++        y_timestamp = self._as_series(y_timestamp, "y_timestamp")
++        self._check_history_boundary(x_timestamp, y_timestamp)
+ 
+-        if df[self.price_cols + [self.vol_col, self.amt_vol]].isnull().values.any():
+-            raise ValueError("Input DataFrame contains NaN values in price or volume columns.")
++        if len(y_timestamp) != pred_len:
++            raise ValueError(
++                f"y_timestamp has {len(y_timestamp)} entries but pred_len={pred_len}."
++            )
+ 
+         x_time_df = calc_time_stamps(x_timestamp)
+         y_time_df = calc_time_stamps(y_timestamp)
+@@ -559,7 +662,7 @@ class KronosPredictor:
+         return pred_df
+ 
+ 
+-    def predict_batch(self, df_list, x_timestamp_list, y_timestamp_list, pred_len, T=1.0, top_k=0, top_p=0.9, sample_count=1, verbose=True):
++    def predict_batch(self, df_list, x_timestamp_list, y_timestamp_list, pred_len, T=0.6, top_k=0, top_p=0.9, sample_count=1, verbose=True):
+         """
+         Perform parallel (batch) prediction on multiple time series. All series must have the same historical length and prediction length (pred_len).
+ 
+@@ -595,24 +698,14 @@ class KronosPredictor:
+         y_lens = []
+ 
+         for i in range(num_series):
+-            df = df_list[i]
+-            if not isinstance(df, pd.DataFrame):
+-                raise ValueError(f"Input at index {i} is not a pandas DataFrame.")
+-            if not all(col in df.columns for col in self.price_cols):
+-                raise ValueError(f"DataFrame at index {i} is missing price columns {self.price_cols}.")
+-
+-            df = df.copy()
+-            if self.vol_col not in df.columns:
+-                df[self.vol_col] = 0.0
+-                df[self.amt_vol] = 0.0
+-            if self.amt_vol not in df.columns and self.vol_col in df.columns:
+-                df[self.amt_vol] = df[self.vol_col] * df[self.price_cols].mean(axis=1)
+-
+-            if df[self.price_cols + [self.vol_col, self.amt_vol]].isnull().values.any():
+-                raise ValueError(f"DataFrame at index {i} contains NaN values in price or volume columns.")
+-
+-            x_timestamp = x_timestamp_list[i]
+-            y_timestamp = y_timestamp_list[i]
++            try:
++                df = self._prepare_frame(df_list[i])
++            except ValueError as exc:
++                raise ValueError(f"DataFrame at index {i}: {exc}") from exc
++
++            df, x_timestamp = self._align_context(df, x_timestamp_list[i])
++            y_timestamp = self._as_series(y_timestamp_list[i], "y_timestamp")
++            self._check_history_boundary(x_timestamp, y_timestamp)
+ 
+             x_time_df = calc_time_stamps(x_timestamp)
+             y_time_df = calc_time_stamps(y_timestamp)
+diff --git a/model/module.py b/model/module.py
+index ac01c25..43065d7 100644
+--- a/model/module.py
++++ b/model/module.py
+@@ -114,6 +114,10 @@ class BinarySphericalQuantizer(nn.Module):
+             persample_entropy = self.get_hard_per_sample_entropy(zb_by_sample)
+             cb_entropy = codebook_entropy(zq, self.basis, self.embed_dim)
+             entropy_penalty = self.gamma0 * persample_entropy - self.gamma * cb_entropy
++            # `avg_prob` is only produced by the soft-entropy branch, but it is
++            # referenced unconditionally in the metrics dict below. Initialise it so
++            # soft_entropy=False does not raise UnboundLocalError.
++            avg_prob = None
+ 
+         # commit loss
+         commit_loss = self.beta * torch.mean(((zq.detach() - z) ** 2).sum(dim=-1))
+@@ -312,6 +316,26 @@ class RotaryPositionalEmbedding(nn.Module):
+         return torch.cat((-x2, x1), dim=-1)
+ 
+ 
++def _padding_to_attn_mask(key_padding_mask, n_heads, q_len, dtype):
++    """Convert a key-padding mask into an additive attention mask.
++
++    Convention: ``1`` (or ``True``) marks a *padded* position that must be ignored.
++    The original implementation added the raw 0/1 tensor to the attention scores,
++    which only shifted padded positions by a constant instead of masking them.
++    """
++    if key_padding_mask is None:
++        return None
++    pad = key_padding_mask
++    if pad.dim() == 3:
++        pad = pad.squeeze(1)
++    pad = pad.to(torch.bool)
++    k_len = pad.size(-1)
++    attn_mask = torch.zeros(
++        (pad.size(0), n_heads, q_len, k_len), dtype=dtype, device=pad.device
++    )
++    return attn_mask.masked_fill(pad[:, None, None, :], torch.finfo(dtype).min)
++
++
+ class MultiHeadAttentionWithRoPE(nn.Module):
+     def __init__(self, d_model, n_heads, attn_dropout_p=0.0, resid_dropout_p=0.0):
+         super().__init__()
+@@ -336,11 +360,7 @@ class MultiHeadAttentionWithRoPE(nn.Module):
+ 
+         q, k = self.rotary(q, k)
+ 
+-        if key_padding_mask is not None:
+-            attn_mask = key_padding_mask.unsqueeze(1).unsqueeze(2)  # [batch, 1, 1, seq_len]
+-            attn_mask = attn_mask.expand(-1, self.n_heads, seq_len, -1)  # [batch, n_heads, q_len, k_len]
+-        else:
+-            attn_mask = None
++        attn_mask = _padding_to_attn_mask(key_padding_mask, self.n_heads, seq_len, q.dtype)
+ 
+         attn_output = F.scaled_dot_product_attention(
+             q, k, v,
+@@ -378,13 +398,13 @@ class MultiHeadCrossAttentionWithRoPE(nn.Module):
+ 
+         q, k = self.rotary(q, k)
+ 
+-        if key_padding_mask is not None:
+-            attn_mask = key_padding_mask.unsqueeze(1).unsqueeze(2)
+-            attn_mask = attn_mask.expand(-1, self.n_heads, q_len, -1)
+-        else:
+-            attn_mask = None
++        attn_mask = _padding_to_attn_mask(key_padding_mask, self.n_heads, q_len, q.dtype)
+ 
+-        is_causal_flag = self.training
++        # Causal masking is only meaningful when query and key lengths are aligned
++        # (teacher-forced training: position i may attend context up to i). During
++        # single-step decoding q_len == 1 while k_len == L; a causal mask there
++        # restricts the query to key[0] only and discards all recent history.
++        is_causal_flag = self.training and q_len == seq_len
+ 
+         attn_output = F.scaled_dot_product_attention(
+             q, k, v,
+diff --git a/tests/test_inference_utils.py b/tests/test_inference_utils.py
+new file mode 100644
+index 0000000..84391c4
+--- /dev/null
++++ b/tests/test_inference_utils.py
+@@ -0,0 +1,51 @@
++"""Offline unit tests for the inference helpers.
++
++These tests deliberately avoid loading model weights so they run without network
++access. They cover two regressions that the golden tests cannot catch because the
++golden tests always call `.eval()` and pass `top_p=1.0`:
++
++* ``top_k_top_p_filtering`` used to return early in the top-k branch, silently
++  ignoring ``top_p``.
++* ``calc_time_stamps`` only accepted a ``pd.Series`` although the public
++  docstrings advertise ``pd.DatetimeIndex``.
++"""
++
++import pandas as pd
++import torch
++
++from model.kronos import calc_time_stamps, top_k_top_p_filtering
++
++
++def test_top_p_is_applied_even_when_top_k_is_set():
++    logits = torch.tensor([[5.0, 4.0, 3.0, 2.0, 1.0]])
++    filtered = top_k_top_p_filtering(logits.clone(), top_k=5, top_p=0.5)
++
++    kept = int((filtered > -1e9).sum().item())
++    assert kept < 5, "top_p must truncate the distribution even when top_k > 0"
++    assert kept >= 1, "at least one token must survive filtering"
++
++
++def test_top_p_alone_matches_expected_kept_mass():
++    logits = torch.zeros(1, 10)
++    filtered = top_k_top_p_filtering(logits.clone(), top_k=0, top_p=0.3)
++    probs = torch.softmax(filtered, dim=-1)
++    # Nucleus sampling keeps the smallest prefix whose mass reaches top_p.
++    assert probs.sum().item() > 0.99
++    kept = int((filtered > -1e9).sum().item())
++    assert 1 <= kept <= 4, f"top_p=0.3 on a uniform 10-way distribution kept {kept} tokens"
++
++
++def test_calc_time_stamps_accepts_datetimeindex():
++    index = pd.date_range("2024-01-01", periods=3, freq="D")
++    stamps = calc_time_stamps(index)
++
++    assert list(stamps.columns) == ["minute", "hour", "weekday", "day", "month"]
++    assert len(stamps) == 3
++    assert int(stamps["day"].iloc[0]) == 1
++
++
++def test_calc_time_stamps_accepts_series():
++    series = pd.Series(pd.date_range("2024-03-05 09:30", periods=2, freq="h"))
++    stamps = calc_time_stamps(series)
++    assert int(stamps["hour"].iloc[0]) == 9
++    assert int(stamps["minute"].iloc[0]) == 30
+diff --git a/tests/test_kronos_regression.py b/tests/test_kronos_regression.py
+index 7fccbff..cec587b 100644
+--- a/tests/test_kronos_regression.py
++++ b/tests/test_kronos_regression.py
+@@ -66,6 +66,11 @@ def test_kronos_predictor_regression(context_len):
+ 
+     predictor = KronosPredictor(model, tokenizer, device=DEVICE, max_context=MAX_CTX_LEN)
+ 
++    # Guard the historical regression: KronosPredictor used to skip `.eval()`, so
++    # dropout stayed active and the cross-attention turned causal with q_len=1.
++    assert predictor.model.training is False, "KronosPredictor must put the model in eval mode"
++    assert predictor.tokenizer.training is False, "KronosPredictor must put the tokenizer in eval mode"
++
+     with torch.no_grad():
+         pred_df = predictor.predict(
+             df=context_features,
+diff --git a/webui/app.py b/webui/app.py
+index d240a37..3db1849 100644
+--- a/webui/app.py
++++ b/webui/app.py
+@@ -22,7 +22,51 @@ except ImportError:
+     print("Warning: Kronos model cannot be imported, will use simulated data for demonstration")
+ 
+ app = Flask(__name__)
+-CORS(app)
++
++# --- Server / CORS configuration ------------------------------------------------
++# The previous implementation ran with the Werkzeug debugger on 0.0.0.0 and a
++# wildcard CORS policy: that exposes an interactive RCE console to the network and
++# lets any website drive the local prediction API. Defaults are now local-only and
++# must be opted out of explicitly via environment variables.
++WEBUI_HOST = os.environ.get('KRONOS_WEBUI_HOST', '127.0.0.1')
++WEBUI_PORT = int(os.environ.get('KRONOS_WEBUI_PORT', '7070'))
++WEBUI_DEBUG = os.environ.get('KRONOS_WEBUI_DEBUG', '0').lower() in ('1', 'true', 'yes')
++WEBUI_CORS_ORIGINS = [
++    origin.strip()
++    for origin in os.environ.get(
++        'KRONOS_WEBUI_CORS_ORIGINS',
++        f'http://127.0.0.1:{WEBUI_PORT},http://localhost:{WEBUI_PORT}',
++    ).split(',')
++    if origin.strip()
++]
++CORS(app, resources={r"/api/*": {"origins": WEBUI_CORS_ORIGINS}})
++
++DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'data')
++
++
++def _safe_data_path(file_path):
++    """Resolve a client-supplied path and confine it to ``DATA_DIR``.
++
++    ``/api/load-data`` and ``/api/predict`` previously forwarded the raw string to
++    ``pd.read_csv``, which allowed arbitrary file reads and path traversal
++    (``/etc/passwd``, ``../../x.csv``). Raises ``ValueError`` when the path escapes
++    the data directory or is not a supported file.
++    """
++    if not file_path or not isinstance(file_path, str):
++        raise ValueError('file_path must be a non-empty string')
++
++    base = os.path.realpath(DATA_DIR)
++    candidate = file_path if os.path.isabs(file_path) else os.path.join(base, file_path)
++    resolved = os.path.realpath(candidate)
++
++    if resolved != base and not resolved.startswith(base + os.sep):
++        raise ValueError('file_path must point inside the data directory')
++    if not resolved.lower().endswith(('.csv', '.feather')):
++        raise ValueError('Unsupported file format')
++    if not os.path.isfile(resolved):
++        raise ValueError('File not found')
++    return resolved
++
+ 
+ # Global variables to store models
+ tokenizer = None
+@@ -59,7 +103,7 @@ AVAILABLE_MODELS = {
+ 
+ def load_data_files():
+     """Scan data directory and return available data files"""
+-    data_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'data')
++    data_dir = DATA_DIR
+     data_files = []
+     
+     if os.path.exists(data_dir):
+@@ -76,14 +120,17 @@ def load_data_files():
+     return data_files
+ 
+ def load_data_file(file_path):
+-    """Load data file"""
++    """Load a data file that is confined to the data directory."""
+     try:
+-        if file_path.endswith('.csv'):
+-            df = pd.read_csv(file_path)
+-        elif file_path.endswith('.feather'):
+-            df = pd.read_feather(file_path)
++        resolved = _safe_data_path(file_path)
++    except ValueError as exc:
++        return None, str(exc)
++
++    try:
++        if resolved.lower().endswith('.csv'):
++            df = pd.read_csv(resolved)
+         else:
+-            return None, "Unsupported file format"
++            df = pd.read_feather(resolved)
+         
+         # Check required columns
+         required_cols = ['open', 'high', 'low', 'close']
+@@ -342,7 +389,9 @@ def get_data_files():
+ def load_data():
+     """Load data file"""
+     try:
+-        data = request.get_json()
++        data = request.get_json(silent=True)
++        if not isinstance(data, dict):
++            return jsonify({'error': 'Request body must be a JSON object'}), 400
+         file_path = data.get('file_path')
+         
+         if not file_path:
+@@ -405,7 +454,9 @@ def load_data():
+ def predict():
+     """Perform prediction"""
+     try:
+-        data = request.get_json()
++        data = request.get_json(silent=True)
++        if not isinstance(data, dict):
++            return jsonify({'error': 'Request body must be a JSON object'}), 400
+         file_path = data.get('file_path')
+         lookback = int(data.get('lookback', 400))
+         pred_len = int(data.get('pred_len', 120))
+@@ -464,10 +515,18 @@ def predict():
+                     
+                     prediction_type = f"Kronos model prediction (within selected window: first {lookback} data points for prediction, last {pred_len} data points for comparison, time span: {time_span})"
+                 else:
+-                    # Use latest data
+-                    x_df = df.iloc[:lookback][required_cols]
+-                    x_timestamp = df.iloc[:lookback]['timestamps']
+-                    y_timestamp = df.iloc[lookback:lookback+pred_len]['timestamps']
++                    # Use latest data: the most recent `pred_len` rows are the target,
++                    # the `lookback` rows immediately before them are the input.
++                    # The previous implementation used df.iloc[:lookback], i.e. the
++                    # OLDEST rows in the file, while still labelling the result
++                    # "latest data" and comparing against rows right after them.
++                    if len(df) < lookback + pred_len:
++                        return jsonify({'error': f'Insufficient data: need at least {lookback + pred_len} rows, got {len(df)}'}), 400
++
++                    latest_start = len(df) - (lookback + pred_len)
++                    x_df = df.iloc[latest_start:latest_start+lookback][required_cols]
++                    x_timestamp = df.iloc[latest_start:latest_start+lookback]['timestamps']
++                    y_timestamp = df.iloc[latest_start+lookback:latest_start+lookback+pred_len]['timestamps']
+                     prediction_type = "Kronos model prediction (latest data)"
+                 
+                 # Ensure timestamps are Series format, not DatetimeIndex, to avoid .dt attribute error in Kronos model
+@@ -520,10 +579,11 @@ def predict():
+                         'amount': float(row['amount']) if 'amount' in row else 0
+                     })
+         else:  # Latest data
+-            # Prediction uses first 400 data points
+-            # Actual data should be 120 data points after first 400 data points
++            # The target is the final `pred_len` rows, preceded by the `lookback` rows
++            # used as input (see the matching branch above).
+             if len(df) >= lookback + pred_len:
+-                actual_df = df.iloc[lookback:lookback+pred_len]
++                latest_start = len(df) - (lookback + pred_len)
++                actual_df = df.iloc[latest_start+lookback:latest_start+lookback+pred_len]
+                 for i, (_, row) in enumerate(actual_df.iterrows()):
+                     actual_data.append({
+                         'timestamp': row['timestamps'].isoformat(),
+@@ -542,8 +602,8 @@ def predict():
+             mask = df['timestamps'] >= start_dt
+             historical_start_idx = df[mask].index[0] if len(df[mask]) > 0 else 0
+         else:
+-            # Latest data: start from beginning
+-            historical_start_idx = 0
++            # Latest data: window is anchored to the end of the series.
++            historical_start_idx = max(0, len(df) - (lookback + pred_len))
+         
+         chart_json = create_prediction_chart(df, pred_df, lookback, pred_len, actual_df, historical_start_idx)
+         
+@@ -632,7 +692,9 @@ def load_model():
+         if not MODEL_AVAILABLE:
+             return jsonify({'error': 'Kronos model library not available'}), 400
+         
+-        data = request.get_json()
++        data = request.get_json(silent=True)
++        if not isinstance(data, dict):
++            return jsonify({'error': 'Request body must be a JSON object'}), 400
+         model_key = data.get('model_key', 'kronos-small')
+         device = data.get('device', 'cpu')
+         
+@@ -705,4 +767,4 @@ if __name__ == '__main__':
+     else:
+         print("Tip: Will use simulated data for demonstration")
+     
+-    app.run(debug=True, host='0.0.0.0', port=7070)
++    app.run(debug=WEBUI_DEBUG, host=WEBUI_HOST, port=WEBUI_PORT)
+diff --git a/webui/run.py b/webui/run.py
+index 64a7b16..45395c3 100644
+--- a/webui/run.py
++++ b/webui/run.py
+@@ -63,23 +63,19 @@ def main():
+     # Start Flask application
+     print("\n🌐 Starting Web server...")
+     
+-    # Set environment variables
+-    os.environ['FLASK_APP'] = 'app.py'
+-    os.environ['FLASK_ENV'] = 'development'
+-    
+     # Start server
+     try:
+-        from app import app
++        from app import app, WEBUI_HOST, WEBUI_PORT, WEBUI_DEBUG
+         print("✅ Web server started successfully!")
+-        print(f"🌐 Access URL: http://localhost:7070")
++        print(f"🌐 Access URL: http://{WEBUI_HOST}:{WEBUI_PORT}")
+         print("💡 Tip: Press Ctrl+C to stop server")
+         
+         # Auto-open browser
+         time.sleep(2)
+-        webbrowser.open('http://localhost:7070')
++        webbrowser.open(f'http://{WEBUI_HOST}:{WEBUI_PORT}')
+         
+-        # Start Flask application
+-        app.run(debug=True, host='0.0.0.0', port=7070)
++        # Start Flask application (local-only, debugger off by default)
++        app.run(debug=WEBUI_DEBUG, host=WEBUI_HOST, port=WEBUI_PORT)
+         
+     except Exception as e:
+         print(f"❌ Startup failed: {e}")
