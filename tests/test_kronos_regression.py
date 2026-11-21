@@ -66,6 +66,11 @@ def test_kronos_predictor_regression(context_len):
 
     predictor = KronosPredictor(model, tokenizer, device=DEVICE, max_context=MAX_CTX_LEN)
 
+    # Guard the historical regression: KronosPredictor used to skip `.eval()`, so
+    # dropout stayed active and the cross-attention turned causal with q_len=1.
+    assert predictor.model.training is False, "KronosPredictor must put the model in eval mode"
+    assert predictor.tokenizer.training is False, "KronosPredictor must put the tokenizer in eval mode"
+
     with torch.no_grad():
         pred_df = predictor.predict(
             df=context_features,

@@ -22,7 +22,51 @@ except ImportError:
     print("Warning: Kronos model cannot be imported, will use simulated data for demonstration")
 
 app = Flask(__name__)
-CORS(app)
+
+# --- Server / CORS configuration ------------------------------------------------
+# The previous implementation ran with the Werkzeug debugger on 0.0.0.0 and a
+# wildcard CORS policy: that exposes an interactive RCE console to the network and
+# lets any website drive the local prediction API. Defaults are now local-only and
+# must be opted out of explicitly via environment variables.
+WEBUI_HOST = os.environ.get('KRONOS_WEBUI_HOST', '127.0.0.1')
+WEBUI_PORT = int(os.environ.get('KRONOS_WEBUI_PORT', '7070'))
+WEBUI_DEBUG = os.environ.get('KRONOS_WEBUI_DEBUG', '0').lower() in ('1', 'true', 'yes')
+WEBUI_CORS_ORIGINS = [
+    origin.strip()
+    for origin in os.environ.get(
+        'KRONOS_WEBUI_CORS_ORIGINS',
+        f'http://127.0.0.1:{WEBUI_PORT},http://localhost:{WEBUI_PORT}',
+    ).split(',')
+    if origin.strip()
+]
+CORS(app, resources={r"/api/*": {"origins": WEBUI_CORS_ORIGINS}})
+
+DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'data')
+
+
+def _safe_data_path(file_path):
+    """Resolve a client-supplied path and confine it to ``DATA_DIR``.
+
+    ``/api/load-data`` and ``/api/predict`` previously forwarded the raw string to
+    ``pd.read_csv``, which allowed arbitrary file reads and path traversal
+    (``/etc/passwd``, ``../../x.csv``). Raises ``ValueError`` when the path escapes
+    the data directory or is not a supported file.
+    """
+    if not file_path or not isinstance(file_path, str):
+        raise ValueError('file_path must be a non-empty string')
+
+    base = os.path.realpath(DATA_DIR)
+    candidate = file_path if os.path.isabs(file_path) else os.path.join(base, file_path)
+    resolved = os.path.realpath(candidate)
+
+    if resolved != base and not resolved.startswith(base + os.sep):
+        raise ValueError('file_path must point inside the data directory')
+    if not resolved.lower().endswith(('.csv', '.feather')):
+        raise ValueError('Unsupported file format')
+    if not os.path.isfile(resolved):
+        raise ValueError('File not found')
+    return resolved
+
 
 # Global variables to store models
 tokenizer = None
@@ -59,7 +103,7 @@ AVAILABLE_MODELS = {
 
 def load_data_files():
     """Scan data directory and return available data files"""
-    data_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'data')
+    data_dir = DATA_DIR
     data_files = []
     
     if os.path.exists(data_dir):
@@ -76,14 +120,17 @@ def load_data_files():
     return data_files
 
 def load_data_file(file_path):
-    """Load data file"""
+    """Load a data file that is confined to the data directory."""
     try:
-        if file_path.endswith('.csv'):
-            df = pd.read_csv(file_path)
-        elif file_path.endswith('.feather'):
-            df = pd.read_feather(file_path)
+        resolved = _safe_data_path(file_path)
+    except ValueError as exc:
+        return None, str(exc)
+
+    try:
+        if resolved.lower().endswith('.csv'):
+            df = pd.read_csv(resolved)
         else:
-            return None, "Unsupported file format"
+            df = pd.read_feather(resolved)
         
         # Check required columns
         required_cols = ['open', 'high', 'low', 'close']
@@ -342,7 +389,9 @@ def get_data_files():
 def load_data():
     """Load data file"""
     try:
-        data = request.get_json()
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({'error': 'Request body must be a JSON object'}), 400
         file_path = data.get('file_path')
         
         if not file_path:
@@ -405,7 +454,9 @@ def load_data():
 def predict():
     """Perform prediction"""
     try:
-        data = request.get_json()
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({'error': 'Request body must be a JSON object'}), 400
         file_path = data.get('file_path')
         lookback = int(data.get('lookback', 400))
         pred_len = int(data.get('pred_len', 120))
@@ -464,10 +515,18 @@ def predict():
                     
                     prediction_type = f"Kronos model prediction (within selected window: first {lookback} data points for prediction, last {pred_len} data points for comparison, time span: {time_span})"
                 else:
-                    # Use latest data
-                    x_df = df.iloc[:lookback][required_cols]
-                    x_timestamp = df.iloc[:lookback]['timestamps']
-                    y_timestamp = df.iloc[lookback:lookback+pred_len]['timestamps']
+                    # Use latest data: the most recent `pred_len` rows are the target,
+                    # the `lookback` rows immediately before them are the input.
+                    # The previous implementation used df.iloc[:lookback], i.e. the
+                    # OLDEST rows in the file, while still labelling the result
+                    # "latest data" and comparing against rows right after them.
+                    if len(df) < lookback + pred_len:
+                        return jsonify({'error': f'Insufficient data: need at least {lookback + pred_len} rows, got {len(df)}'}), 400
+
+                    latest_start = len(df) - (lookback + pred_len)
+                    x_df = df.iloc[latest_start:latest_start+lookback][required_cols]
+                    x_timestamp = df.iloc[latest_start:latest_start+lookback]['timestamps']
+                    y_timestamp = df.iloc[latest_start+lookback:latest_start+lookback+pred_len]['timestamps']
                     prediction_type = "Kronos model prediction (latest data)"
                 
                 # Ensure timestamps are Series format, not DatetimeIndex, to avoid .dt attribute error in Kronos model
@@ -520,10 +579,11 @@ def predict():
                         'amount': float(row['amount']) if 'amount' in row else 0
                     })
         else:  # Latest data
-            # Prediction uses first 400 data points
-            # Actual data should be 120 data points after first 400 data points
+            # The target is the final `pred_len` rows, preceded by the `lookback` rows
+            # used as input (see the matching branch above).
             if len(df) >= lookback + pred_len:
-                actual_df = df.iloc[lookback:lookback+pred_len]
+                latest_start = len(df) - (lookback + pred_len)
+                actual_df = df.iloc[latest_start+lookback:latest_start+lookback+pred_len]
                 for i, (_, row) in enumerate(actual_df.iterrows()):
                     actual_data.append({
                         'timestamp': row['timestamps'].isoformat(),
@@ -542,8 +602,8 @@ def predict():
             mask = df['timestamps'] >= start_dt
             historical_start_idx = df[mask].index[0] if len(df[mask]) > 0 else 0
         else:
-            # Latest data: start from beginning
-            historical_start_idx = 0
+            # Latest data: window is anchored to the end of the series.
+            historical_start_idx = max(0, len(df) - (lookback + pred_len))
         
         chart_json = create_prediction_chart(df, pred_df, lookback, pred_len, actual_df, historical_start_idx)
         
@@ -632,7 +692,9 @@ def load_model():
         if not MODEL_AVAILABLE:
             return jsonify({'error': 'Kronos model library not available'}), 400
         
-        data = request.get_json()
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({'error': 'Request body must be a JSON object'}), 400
         model_key = data.get('model_key', 'kronos-small')
         device = data.get('device', 'cpu')
         
@@ -705,4 +767,4 @@ if __name__ == '__main__':
     else:
         print("Tip: Will use simulated data for demonstration")
     
-    app.run(debug=True, host='0.0.0.0', port=7070)
+    app.run(debug=WEBUI_DEBUG, host=WEBUI_HOST, port=WEBUI_PORT)

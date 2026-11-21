@@ -14,8 +14,22 @@ from typing import Dict, List, Tuple, Optional
 
 warnings.filterwarnings('ignore')
 
+# --- Example-level correctness switches ----------------------------------------
+# ENABLE_MARKET_ADJUSTMENT: the original script multiplied the model's price path
+# by a hand-tuned "market/sector/macro" factor clamped to 0.85–1.15. That silently
+# replaces the model output with a non-reproducible, non-attributable number, so it
+# is disabled by default. Enable only if you explicitly want the heuristic overlay.
+ENABLE_MARKET_ADJUSTMENT = False
+
+# ALLOW_SYNTHETIC_FALLBACK: when the real quote API fails the original script
+# fabricated OHLCV with a random walk. Such data looks plausible but has no market
+# meaning, so we fail loudly instead. Set to True only for UI smoke tests.
+ALLOW_SYNTHETIC_FALLBACK = False
+
 # 添加项目路径以便导入自定义模块
 sys.path.append("../")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from trade_calendar import get_trading_days
 try:
     from model import Kronos, KronosTokenizer, KronosPredictor
 except ImportError:
@@ -35,9 +49,13 @@ def ensure_output_directory(output_dir):
     return output_dir
 
 
-def fetch_real_stock_data(stock_code, period="daily", adjust="qfq"):
+def fetch_real_stock_data(stock_code, period="daily", adjust=""):
     """
     使用AKShare获取真实股票数据
+
+    `adjust=""` returns unadjusted prices. The pretrained model was fitted on raw
+    OHLC series; forward-adjusted (`qfq`) history removes ex-dividend gaps and shifts
+    the input distribution away from what the model saw during pretraining.
     """
     try:
         print(f"📡 正在通过AKShare获取 {stock_code} 的真实股票数据...")
@@ -92,19 +110,29 @@ def get_stock_data_with_retry_all_history(stock_code="600580", retry_count=2):
     """
     print(f"🔄 尝试获取股票 {stock_code} 的真实历史数据...")
 
-    # 优先使用AKShare获取真实数据
-    df = fetch_real_stock_data(stock_code, "daily", "qfq")
+    # 优先使用AKShare获取真实数据（不复权，与预训练口径一致）
+    df = fetch_real_stock_data(stock_code, "daily", "")
 
     if df is not None:
         return df
-    else:
-        print("⚠️ 真实数据获取失败，使用基于真实价格的模拟数据...")
+
+    if ALLOW_SYNTHETIC_FALLBACK:
+        print("⚠️ 真实数据获取失败，使用合成数据（仅用于界面测试，结果无市场含义）")
         return create_realistic_fallback_data(stock_code)
+
+    raise RuntimeError(
+        f"无法获取 {stock_code} 的真实行情数据，且已禁用合成数据回退。"
+        "请检查网络/数据源，或在明确知道后果时将 ALLOW_SYNTHETIC_FALLBACK 设为 True。"
+    )
 
 
 def create_realistic_fallback_data(stock_code="600580"):
     """
     基于真实价格的备用数据生成函数
+
+    WARNING: this produces a *synthetic random walk*, not market data. It exists
+    only so the UI can be exercised offline. Any prediction or accuracy computed
+    from these rows is meaningless. Callers must opt in via ALLOW_SYNTHETIC_FALLBACK.
     """
     # 基于真实市场价格的参考数据
     real_stock_references = {
@@ -122,10 +150,10 @@ def create_realistic_fallback_data(stock_code="600580"):
         'range': (15.0, 25.0)
     })
 
-    # 生成最近1年的交易日数据
+    # 生成最近1年的交易日数据（使用真实交易日历，剔除节假日）
     end_date = datetime.now()
     start_date = end_date - timedelta(days=365)
-    dates = pd.bdate_range(start=start_date, end=end_date, freq='B')
+    dates = get_trading_days(start_date, end_date)
 
     # 生成基于真实价格的价格序列
     np.random.seed(42)
@@ -721,7 +749,10 @@ def enhance_prediction_with_market_factors(
         market_analysis, sector_analysis, macro_analysis, fundamental_analysis
     )
 
-    print(f"📈 综合调整因子: {adjustment_factor:.4f}")
+    if ENABLE_MARKET_ADJUSTMENT:
+        print(f"📈 综合调整因子: {adjustment_factor:.4f}")
+    else:
+        print("📈 市场调整因子已禁用：输出为模型原始预测（未被主观因子缩放）")
 
     # 应用调整到预测结果
     enhanced_prediction = prediction_df.copy()
@@ -757,7 +788,13 @@ def enhance_prediction_with_market_factors(
 def calculate_enhanced_adjustment_factor(market_analysis, sector_analysis, macro_analysis, fundamental_analysis):
     """
     计算基于多维度市场因素的调整因子 - 更平衡的方法
+
+    Disabled unless ENABLE_MARKET_ADJUSTMENT is True: rescaling the model output by
+    a subjective heuristic makes the displayed series no longer a model prediction.
     """
+    if not ENABLE_MARKET_ADJUSTMENT:
+        return 1.0
+
     base_factor = 1.0
     factors_log = []
 
@@ -1195,8 +1232,8 @@ def run_comprehensive_kronos_prediction(stock_code, stock_name, data_dir, pred_d
 
         # 6. 准备输入数据
         print("步骤6: 准备输入数据...")
-        x_df = df.loc[-lookback:, ['open', 'high', 'low', 'close', 'volume', 'amount']].reset_index(drop=True)
-        x_timestamp = df.loc[-lookback:, 'timestamps'].reset_index(drop=True)
+        x_df = df.iloc[-lookback:][['open', 'high', 'low', 'close', 'volume', 'amount']].reset_index(drop=True)
+        x_timestamp = df['timestamps'].iloc[-lookback:].reset_index(drop=True)
 
         # 生成未来日期
         last_historical_date = df['timestamps'].iloc[-1]
@@ -1226,7 +1263,7 @@ def run_comprehensive_kronos_prediction(stock_code, stock_name, data_dir, pred_d
         # 8. 使用多维度市场因素增强预测
         print("步骤8: 应用多维度市场因素增强预测...")
         enhanced_pred_df, enhancement_info = enhance_prediction_with_market_factors(
-            df.loc[-lookback:].reset_index(drop=True),
+            df.iloc[-lookback:].reset_index(drop=True),
             pred_df,
             stock_code,
             market_analyzer
@@ -1240,7 +1277,7 @@ def run_comprehensive_kronos_prediction(stock_code, stock_name, data_dir, pred_d
 
         # 10. 可视化结果
         print("步骤9: 生成综合版可视化图表...")
-        historical_df = df.loc[-lookback:].reset_index(drop=True)
+        historical_df = df.iloc[-lookback:].reset_index(drop=True)
         hist_prices, base_pred_prices = plot_comprehensive_prediction(
             historical_df, pred_df, future_dates, stock_code, stock_name, output_dir, enhancement_info
         )

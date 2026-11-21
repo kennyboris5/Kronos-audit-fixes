@@ -114,6 +114,10 @@ class BinarySphericalQuantizer(nn.Module):
             persample_entropy = self.get_hard_per_sample_entropy(zb_by_sample)
             cb_entropy = codebook_entropy(zq, self.basis, self.embed_dim)
             entropy_penalty = self.gamma0 * persample_entropy - self.gamma * cb_entropy
+            # `avg_prob` is only produced by the soft-entropy branch, but it is
+            # referenced unconditionally in the metrics dict below. Initialise it so
+            # soft_entropy=False does not raise UnboundLocalError.
+            avg_prob = None
 
         # commit loss
         commit_loss = self.beta * torch.mean(((zq.detach() - z) ** 2).sum(dim=-1))
@@ -312,6 +316,26 @@ class RotaryPositionalEmbedding(nn.Module):
         return torch.cat((-x2, x1), dim=-1)
 
 
+def _padding_to_attn_mask(key_padding_mask, n_heads, q_len, dtype):
+    """Convert a key-padding mask into an additive attention mask.
+
+    Convention: ``1`` (or ``True``) marks a *padded* position that must be ignored.
+    The original implementation added the raw 0/1 tensor to the attention scores,
+    which only shifted padded positions by a constant instead of masking them.
+    """
+    if key_padding_mask is None:
+        return None
+    pad = key_padding_mask
+    if pad.dim() == 3:
+        pad = pad.squeeze(1)
+    pad = pad.to(torch.bool)
+    k_len = pad.size(-1)
+    attn_mask = torch.zeros(
+        (pad.size(0), n_heads, q_len, k_len), dtype=dtype, device=pad.device
+    )
+    return attn_mask.masked_fill(pad[:, None, None, :], torch.finfo(dtype).min)
+
+
 class MultiHeadAttentionWithRoPE(nn.Module):
     def __init__(self, d_model, n_heads, attn_dropout_p=0.0, resid_dropout_p=0.0):
         super().__init__()
@@ -336,11 +360,7 @@ class MultiHeadAttentionWithRoPE(nn.Module):
 
         q, k = self.rotary(q, k)
 
-        if key_padding_mask is not None:
-            attn_mask = key_padding_mask.unsqueeze(1).unsqueeze(2)  # [batch, 1, 1, seq_len]
-            attn_mask = attn_mask.expand(-1, self.n_heads, seq_len, -1)  # [batch, n_heads, q_len, k_len]
-        else:
-            attn_mask = None
+        attn_mask = _padding_to_attn_mask(key_padding_mask, self.n_heads, seq_len, q.dtype)
 
         attn_output = F.scaled_dot_product_attention(
             q, k, v,
@@ -378,13 +398,13 @@ class MultiHeadCrossAttentionWithRoPE(nn.Module):
 
         q, k = self.rotary(q, k)
 
-        if key_padding_mask is not None:
-            attn_mask = key_padding_mask.unsqueeze(1).unsqueeze(2)
-            attn_mask = attn_mask.expand(-1, self.n_heads, q_len, -1)
-        else:
-            attn_mask = None
+        attn_mask = _padding_to_attn_mask(key_padding_mask, self.n_heads, q_len, q.dtype)
 
-        is_causal_flag = self.training
+        # Causal masking is only meaningful when query and key lengths are aligned
+        # (teacher-forced training: position i may attend context up to i). During
+        # single-step decoding q_len == 1 while k_len == L; a causal mask there
+        # restricts the query to key[0] only and discards all recent history.
+        is_causal_flag = self.training and q_len == seq_len
 
         attn_output = F.scaled_dot_product_attention(
             q, k, v,

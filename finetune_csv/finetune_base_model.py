@@ -24,6 +24,12 @@ from config_loader import CustomFinetuneConfig
 
 class CustomKlineDataset(Dataset):
     
+    # Canonical feature order required by the pretrained tokenizer (d_in = 6).
+    # Downstream code and the tokenizer both assume `close` sits at index 3, so the
+    # order is asserted rather than silently inherited from whatever the CSV has.
+    FEATURE_LIST = ['open', 'high', 'low', 'close', 'volume', 'amount']
+    CLOSE_INDEX = FEATURE_LIST.index('close')
+
     def __init__(self, data_path, data_type='train', lookback_window=90, predict_window=10, 
                  clip=5.0, seed=100, train_ratio=0.7, val_ratio=0.15, test_ratio=0.15):
         self.data_path = data_path
@@ -37,7 +43,8 @@ class CustomKlineDataset(Dataset):
         self.val_ratio = val_ratio
         self.test_ratio = test_ratio
         
-        self.feature_list = ['open', 'high', 'low', 'close', 'volume', 'amount']
+        self.feature_list = list(self.FEATURE_LIST)
+        assert self.feature_list[self.CLOSE_INDEX] == 'close', "close must stay at index 3"
         self.time_feature_list = ['minute', 'hour', 'weekday', 'day', 'month']
         
         self.py_rng = random.Random(seed)
@@ -51,7 +58,16 @@ class CustomKlineDataset(Dataset):
     
     def _load_and_preprocess_data(self):
         df = pd.read_csv(self.data_path)
-        
+
+        required = ['timestamps'] + self.feature_list
+        missing = [c for c in required if c not in df.columns]
+        if missing:
+            raise ValueError(
+                f"{self.data_path} is missing required columns {missing}. "
+                f"Expected feature order: {self.feature_list} "
+                "(the pretrained tokenizer has d_in=6 and assumes close at index 3)."
+            )
+
         df['timestamps'] = pd.to_datetime(df['timestamps'])
         df = df.sort_values('timestamps').reset_index(drop=True)
         
@@ -122,7 +138,14 @@ class CustomKlineDataset(Dataset):
         x = window_data[self.feature_list].values.astype(np.float32)
         x_stamp = window_data[self.time_feature_list].values.astype(np.float32)
         
-        x_mean, x_std = np.mean(x, axis=0), np.std(x, axis=0)
+        # Normalisation statistics must be computed on the LOOKBACK CONTEXT ONLY.
+        # `self.window` spans lookback + predict + 1 rows and therefore contains the
+        # prediction target. Taking mean/std over the whole window leaked the future
+        # level/volatility of the target interval into every sample; because the
+        # validation set is built from the same class, it also contaminated val loss
+        # and best-checkpoint selection.
+        past = x[:self.lookback_window]
+        x_mean, x_std = np.mean(past, axis=0), np.std(past, axis=0)
         x = (x - x_mean) / (x_std + 1e-5)
         x = np.clip(x, -self.clip, self.clip)
         

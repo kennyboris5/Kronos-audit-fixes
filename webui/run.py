@@ -63,23 +63,19 @@ def main():
     # Start Flask application
     print("\n🌐 Starting Web server...")
     
-    # Set environment variables
-    os.environ['FLASK_APP'] = 'app.py'
-    os.environ['FLASK_ENV'] = 'development'
-    
     # Start server
     try:
-        from app import app
+        from app import app, WEBUI_HOST, WEBUI_PORT, WEBUI_DEBUG
         print("✅ Web server started successfully!")
-        print(f"🌐 Access URL: http://localhost:7070")
+        print(f"🌐 Access URL: http://{WEBUI_HOST}:{WEBUI_PORT}")
         print("💡 Tip: Press Ctrl+C to stop server")
         
         # Auto-open browser
         time.sleep(2)
-        webbrowser.open('http://localhost:7070')
+        webbrowser.open(f'http://{WEBUI_HOST}:{WEBUI_PORT}')
         
-        # Start Flask application
-        app.run(debug=True, host='0.0.0.0', port=7070)
+        # Start Flask application (local-only, debugger off by default)
+        app.run(debug=WEBUI_DEBUG, host=WEBUI_HOST, port=WEBUI_PORT)
         
     except Exception as e:
         print(f"❌ Startup failed: {e}")

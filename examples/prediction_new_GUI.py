@@ -20,8 +20,15 @@ import matplotlib.ticker as ticker
 
 warnings.filterwarnings('ignore')
 
+# --- Example-level correctness switches (see prediction_new.py) ----------------
+ENABLE_MARKET_ADJUSTMENT = False  # do not rescale the model output by a heuristic
+ALLOW_SYNTHETIC_FALLBACK = False  # never fabricate OHLCV silently
+ENABLE_PREDICTION_SMOOTHING = False  # smoothing rewrites the model output
+
 # 添加项目路径以便导入自定义模块
 sys.path.append("../")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from trade_calendar import get_trading_days
 try:
     from model import Kronos, KronosTokenizer, KronosPredictor
 except ImportError:
@@ -337,9 +344,12 @@ def ensure_output_directory(output_dir):
     return output_dir
 
 
-def fetch_real_stock_data(stock_code, period="daily", adjust="qfq"):
+def fetch_real_stock_data(stock_code, period="daily", adjust=""):
     """
     使用AKShare获取真实股票数据
+
+    `adjust=""` keeps prices unadjusted, matching the raw OHLC series the model was
+    pretrained on. `qfq` removes ex-dividend gaps and shifts the input distribution.
     """
     try:
         print(f"📡 正在通过AKShare获取 {stock_code} 的真实股票数据...")
@@ -394,19 +404,28 @@ def get_stock_data_with_retry_all_history(stock_code="600580", retry_count=2):
     """
     print(f"🔄 尝试获取股票 {stock_code} 的真实历史数据...")
 
-    # 优先使用AKShare获取真实数据
-    df = fetch_real_stock_data(stock_code, "daily", "qfq")
+    # 优先使用AKShare获取真实数据（不复权，与预训练口径一致）
+    df = fetch_real_stock_data(stock_code, "daily", "")
 
     if df is not None:
         return df
-    else:
-        print("⚠️ 真实数据获取失败，使用基于真实价格的模拟数据...")
+
+    if ALLOW_SYNTHETIC_FALLBACK:
+        print("⚠️ 真实数据获取失败，使用合成数据（仅用于界面测试，结果无市场含义）")
         return create_realistic_fallback_data(stock_code)
+
+    raise RuntimeError(
+        f"无法获取 {stock_code} 的真实行情数据，且已禁用合成数据回退。"
+        "请检查网络/数据源，或在明确知道后果时将 ALLOW_SYNTHETIC_FALLBACK 设为 True。"
+    )
 
 
 def create_realistic_fallback_data(stock_code="600580"):
     """
     基于真实价格的备用数据生成函数
+
+    WARNING: synthetic random walk, not market data. Only for UI smoke tests; any
+    metric computed from these rows is meaningless.
     """
     # 基于真实市场价格的参考数据
     real_stock_references = {
@@ -427,7 +446,7 @@ def create_realistic_fallback_data(stock_code="600580"):
     # 生成最近1年的交易日数据
     end_date = datetime.now()
     start_date = end_date - timedelta(days=365)
-    dates = pd.bdate_range(start=start_date, end=end_date, freq='B')
+    dates = get_trading_days(start_date, end_date)
 
     # 生成基于真实价格的价格序列
     np.random.seed(42)
@@ -997,7 +1016,14 @@ class EnhancedMarketFactorAnalyzer:
 def smooth_prediction_results(prediction_df, historical_df, smooth_factor=0.3):
     """
     🎯 优化预测结果的平滑处理，避免剧烈波动
+
+    Disabled by default. A centred rolling mean rewrites each forecast point using
+    *later* forecast points, and the trend multiplier adds another hand-tuned
+    distortion, so the plotted series is no longer the model's output.
     """
+    if not ENABLE_PREDICTION_SMOOTHING:
+        return prediction_df
+
     print("🔄 应用预测结果平滑处理...")
 
     smoothed_df = prediction_df.copy()
@@ -1011,10 +1037,10 @@ def smooth_prediction_results(prediction_df, historical_df, smooth_factor=0.3):
         if col in smoothed_df.columns:
             original_values = smoothed_df[col].values
 
-            # 应用移动平均平滑
+            # 因果平滑：只使用当前及更早的预测点，不使用后续点
             window_size = max(3, min(7, len(original_values) // 5))
             smoothed_values = pd.Series(original_values).rolling(
-                window=window_size, center=True, min_periods=1
+                window=window_size, center=False, min_periods=1
             ).mean()
 
             # 结合历史趋势进行微调
@@ -1027,8 +1053,8 @@ def smooth_prediction_results(prediction_df, historical_df, smooth_factor=0.3):
         hist_volume_mean = historical_df['volume'].tail(20).mean()
         current_volume = smoothed_df['volume'].values
 
-        # 保持成交量在合理范围内
-        volume_factor = 0.8 + 0.4 * np.random.random(len(current_volume))
+        # 保持成交量在合理范围内（确定性缩放，不使用随机因子）
+        volume_factor = 1.0
         adjusted_volume = current_volume * volume_factor
 
         # 确保成交量不会异常波动
@@ -1094,8 +1120,11 @@ def apply_post_holiday_adjustment(prediction_df, future_dates, holiday_periods):
         if post_holiday_indices:
             for col in ['close', 'open', 'high', 'low']:
                 if col in adjusted_df.columns:
+                    col_pos = adjusted_df.columns.get_loc(col)
                     for idx in post_holiday_indices:
-                        adjusted_df.iloc[idx][col] = adjusted_df.iloc[idx][col] * (1 + effect_strength)
+                        # Positional assignment; `df.iloc[idx][col] = ...` writes to a
+                        # temporary Series and never reaches the DataFrame.
+                        adjusted_df.iloc[idx, col_pos] = adjusted_df.iloc[idx, col_pos] * (1 + effect_strength)
 
     print("✅ 节后调整完成")
     return adjusted_df
@@ -1125,10 +1154,13 @@ def validate_prediction_results(historical_df, prediction_df, max_price_change=0
 
                 # 如果预测价格超出合理范围，进行修正
                 if abs(predicted_price - current_price) > max_allowed_change:
-                    # 基于历史波动率进行修正
-                    correction_factor = 0.8 + 0.4 * np.random.random()
-                    corrected_price = current_price * (1 + (predicted_price / current_price - 1) * correction_factor)
-                    validated_df.iloc[i][col] = corrected_price
+                    # Deterministic clamp: the previous implementation multiplied by a
+                    # random 0.8–1.2 factor and wrote through a chained assignment
+                    # (`df.iloc[i][col] = ...`), which only mutated a temporary copy,
+                    # so the correction was both random and silently ineffective.
+                    direction = 1.0 if predicted_price > current_price else -1.0
+                    corrected_price = current_price + direction * max_allowed_change
+                    validated_df.iloc[i, validated_df.columns.get_loc(col)] = corrected_price
 
                     print(f"⚠️  修正异常{col}价格: {predicted_price:.2f} -> {corrected_price:.2f}")
 
@@ -1200,8 +1232,8 @@ def run_comprehensive_prediction_gui(stock_code, stock_name, data_dir, pred_days
 
         # 6. 准备输入数据
         update_progress("步骤6: 准备输入数据...")
-        x_df = df.loc[-lookback:, ['open', 'high', 'low', 'close', 'volume', 'amount']].reset_index(drop=True)
-        x_timestamp = df.loc[-lookback:, 'timestamps'].reset_index(drop=True)
+        x_df = df.iloc[-lookback:][['open', 'high', 'low', 'close', 'volume', 'amount']].reset_index(drop=True)
+        x_timestamp = df['timestamps'].iloc[-lookback:].reset_index(drop=True)
 
         # 生成未来日期 - 🎯 修复：只生成交易日
         last_historical_date = df['timestamps'].iloc[-1]
@@ -1233,7 +1265,7 @@ def run_comprehensive_prediction_gui(stock_code, stock_name, data_dir, pred_days
 
         # 🎯 新增：对基础预测进行合理性检查
         update_progress("步骤7.2: 验证预测结果合理性...")
-        historical_df_for_validation = df.loc[-lookback:].reset_index(drop=True)
+        historical_df_for_validation = df.iloc[-lookback:].reset_index(drop=True)
         validated_pred_df = validate_prediction_results(historical_df_for_validation, pred_df)
 
         # 🎯 新增：对基础预测进行平滑处理
@@ -1255,7 +1287,7 @@ def run_comprehensive_prediction_gui(stock_code, stock_name, data_dir, pred_days
         # 8. 使用多维度市场因素增强预测
         update_progress("步骤8: 应用多维度市场因素增强预测...")
         enhanced_pred_df, enhancement_info = enhance_prediction_with_market_factors(
-            df.loc[-lookback:].reset_index(drop=True),
+            df.iloc[-lookback:].reset_index(drop=True),
             adjusted_pred_df,  # 使用平滑调整后的预测结果
             stock_code,
             market_analyzer
@@ -1270,7 +1302,7 @@ def run_comprehensive_prediction_gui(stock_code, stock_name, data_dir, pred_days
 
         # 10. 生成预测图表
         update_progress("步骤10: 生成预测图表...")
-        historical_df = df.loc[-lookback:].reset_index(drop=True)
+        historical_df = df.iloc[-lookback:].reset_index(drop=True)
         chart_path = plot_optimized_prediction_gui(
             historical_df, adjusted_pred_df, enhanced_pred_df, future_dates,
             stock_code, stock_name, output_dir, enhancement_info
@@ -1341,7 +1373,10 @@ def enhance_prediction_with_market_factors(historical_df, prediction_df, stock_c
         market_analysis, sector_analysis, macro_analysis, fundamental_analysis
     )
 
-    print(f"📈 综合调整因子: {adjustment_factor:.4f}")
+    if ENABLE_MARKET_ADJUSTMENT:
+        print(f"📈 综合调整因子: {adjustment_factor:.4f}")
+    else:
+        print("📈 市场调整因子已禁用：输出为模型原始预测（未被主观因子缩放）")
 
     # 应用调整到预测结果
     enhanced_prediction = prediction_df.copy()
@@ -1369,7 +1404,13 @@ def enhance_prediction_with_market_factors(historical_df, prediction_df, stock_c
 def calculate_enhanced_adjustment_factor(market_analysis, sector_analysis, macro_analysis, fundamental_analysis):
     """
     计算基于多维度市场因素的调整因子
+
+    Returns 1.0 unless ENABLE_MARKET_ADJUSTMENT is True: rescaling the model output
+    by a subjective heuristic turns the chart into a hand-tuned forecast.
     """
+    if not ENABLE_MARKET_ADJUSTMENT:
+        return 1.0
+
     base_factor = 1.0
 
     # 1. 大盘趋势影响 (权重25%)

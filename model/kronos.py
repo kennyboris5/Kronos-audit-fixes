@@ -349,9 +349,10 @@ def top_k_top_p_filtering(
         # Remove all tokens with a probability less than the last token of the top-k
         indices_to_remove = logits < torch.topk(logits, top_k)[0][..., -1, None]
         logits[indices_to_remove] = filter_value
-        return logits
+        # NOTE: do NOT return here. Previously an early `return` short-circuited the
+        # nucleus branch below, so `top_p` was silently ignored whenever `top_k > 0`.
 
-    if top_p < 1.0:
+    if top_p < 1.0 and top_p > 0.0:
         sorted_logits, sorted_indices = torch.sort(logits, descending=True)
         cumulative_probs = torch.cumsum(F.softmax(sorted_logits, dim=-1), dim=-1)
 
@@ -367,14 +368,16 @@ def top_k_top_p_filtering(
         # scatter sorted tensors to original indexing
         indices_to_remove = sorted_indices_to_remove.scatter(1, sorted_indices, sorted_indices_to_remove)
         logits[indices_to_remove] = filter_value
-        return logits
+
+    return logits
 
 
 def sample_from_logits(logits, temperature=1.0, top_k=None, top_p=None, sample_logits=True):
+    if temperature is None or temperature <= 0:
+        raise ValueError(f"temperature must be > 0, got {temperature}")
     logits = logits / temperature
-    if top_k is not None or top_p is not None:
-        if top_k > 0 or top_p < 1.0:
-            logits = top_k_top_p_filtering(logits, top_k=top_k, top_p=top_p)
+    if (top_k is not None and top_k > 0) or (top_p is not None and 0 < top_p < 1.0):
+        logits = top_k_top_p_filtering(logits, top_k=top_k or 0, top_p=1.0 if top_p is None else top_p)
 
     probs = F.softmax(logits, dim=-1)
 
@@ -470,6 +473,16 @@ def auto_regressive_inference(tokenizer, model, x, x_stamp, y_stamp, max_context
 
 
 def calc_time_stamps(x_timestamp):
+    """Build calendar features from timestamps.
+
+    Accepts ``pd.Series``, ``pd.DatetimeIndex``, or any array-like of datetimes.
+    The public docstrings of ``predict``/``predict_batch`` advertise
+    ``pd.DatetimeIndex`` as a valid input, so normalise it here instead of
+    raising ``AttributeError`` on the ``.dt`` accessor.
+    """
+    if not isinstance(x_timestamp, pd.Series):
+        x_timestamp = pd.Series(pd.to_datetime(x_timestamp))
+
     time_df = pd.DataFrame()
     time_df['minute'] = x_timestamp.dt.minute
     time_df['hour'] = x_timestamp.dt.hour
@@ -502,8 +515,89 @@ class KronosPredictor:
         
         self.device = device
 
-        self.tokenizer = self.tokenizer.to(self.device)
-        self.model = self.model.to(self.device)
+        # Inference-only wrapper: dropout must be disabled. `nn.Module` defaults to
+        # training=True, so without `.eval()` the 0.2 ffn/resid dropout stayed active
+        # during inference (non-reproducible, noisy predictions). It also left
+        # `self.training == True`, which used to switch the cross-attention to a
+        # causal mask that is invalid for single-step decoding (see module.py).
+        self.tokenizer = self.tokenizer.to(self.device).eval()
+        self.model = self.model.to(self.device).eval()
+
+    # Inference hyper-parameters as reported in the paper (Table 6, forecasting task:
+    # T=0.6, top-p=0.90, N=10). The public API historically defaulted to T=1.0 /
+    # sample_count=1, which is *not* the configuration the paper evaluates.
+    PAPER_INFERENCE_CONFIG = {"T": 0.6, "top_p": 0.90, "sample_count": 10}
+
+    def _prepare_frame(self, df):
+        """Validate columns and fill only the *missing* optional channels.
+
+        The tokenizer is fixed at ``d_in=6`` (open/high/low/close/volume/amount) and
+        the paper (Appendix B) treats a zero-filled volume/amount as an in-distribution
+        input, so a missing ``volume`` is zero-filled. A real ``amount`` supplied by
+        the caller must never be overwritten just because ``volume`` is absent.
+        """
+        if not isinstance(df, pd.DataFrame):
+            raise ValueError("Input must be a pandas DataFrame.")
+        if not all(col in df.columns for col in self.price_cols):
+            raise ValueError(f"Price columns {self.price_cols} not found in DataFrame.")
+
+        df = df.copy()
+        if self.vol_col not in df.columns:
+            df[self.vol_col] = 0.0
+        if self.amt_vol not in df.columns:
+            df[self.amt_vol] = df[self.vol_col] * df[self.price_cols].mean(axis=1)
+
+        feat_cols = self.price_cols + [self.vol_col, self.amt_vol]
+        if df[feat_cols].isnull().values.any():
+            raise ValueError("Input DataFrame contains NaN values in price or volume columns.")
+        return df
+
+    @staticmethod
+    def _as_series(ts, name="timestamp"):
+        """Normalise Series / DatetimeIndex / array-like into a reset Series."""
+        if isinstance(ts, pd.Series):
+            return ts.reset_index(drop=True)
+        if isinstance(ts, pd.DatetimeIndex):
+            return pd.Series(ts)
+        return pd.Series(pd.to_datetime(ts), name=name)
+
+    def _align_context(self, df, x_timestamp):
+        """Trim to the last ``max_context`` rows.
+
+        The model only ever attends to ``max_context`` steps, so the normalisation
+        statistics (μ/σ) must be computed on exactly the rows that are fed in.
+        Computing them over a longer frame both dilutes the statistics and, if that
+        frame contains the prediction target, turns z-scoring into a look-ahead
+        operation.
+        """
+        x_timestamp = self._as_series(x_timestamp, "x_timestamp")
+        if len(df) != len(x_timestamp):
+            raise ValueError(
+                f"df has {len(df)} rows but x_timestamp has {len(x_timestamp)} entries."
+            )
+        if len(df) > self.max_context:
+            df = df.iloc[-self.max_context:]
+            x_timestamp = x_timestamp.iloc[-self.max_context:]
+        return df.reset_index(drop=True), x_timestamp.reset_index(drop=True)
+
+    @staticmethod
+    def _check_history_boundary(x_timestamp, y_timestamp):
+        """Reject inputs whose history already overlaps the forecast range.
+
+        Makes the "Z-score look-ahead" condition unreachable through the public API:
+        if the last history timestamp is after the first forecast timestamp, the
+        caller has passed data that was not available at prediction time.
+        """
+        if len(x_timestamp) == 0 or len(y_timestamp) == 0:
+            return
+        last_hist = pd.Timestamp(x_timestamp.iloc[-1])
+        first_future = pd.Timestamp(y_timestamp.iloc[0])
+        if last_hist > first_future:
+            raise ValueError(
+                "Input history overlaps the forecast range: last x_timestamp "
+                f"({last_hist}) is after first y_timestamp ({first_future}). "
+                "Pass only information available at prediction time."
+            )
 
     def generate(self, x, x_stamp, y_stamp, pred_len, T, top_k, top_p, sample_count, verbose):
 
@@ -516,23 +610,32 @@ class KronosPredictor:
         preds = preds[:, -pred_len:, :]
         return preds
 
-    def predict(self, df, x_timestamp, y_timestamp, pred_len, T=1.0, top_k=0, top_p=0.9, sample_count=1, verbose=True):
+    def predict(self, df, x_timestamp, y_timestamp, pred_len, T=0.6, top_k=0, top_p=0.9, sample_count=1, verbose=True):
+        """Predict ``pred_len`` future steps from a historical window.
 
-        if not isinstance(df, pd.DataFrame):
-            raise ValueError("Input must be a pandas DataFrame.")
+        Args:
+            df: historical OHLC(V, amount) DataFrame. Only rows that fit inside
+                ``max_context`` are used; the most recent rows win.
+            x_timestamp: history timestamps (Series, DatetimeIndex or array-like).
+            y_timestamp: future timestamps, length ``pred_len``.
+            pred_len: number of steps to forecast.
+            T: sampling temperature. Defaults to the paper's 0.6 (Table 6).
+            top_k: top-k filter, 0 disables it.
+            top_p: nucleus threshold, 1.0 disables it.
+            sample_count: parallel samples averaged internally. The paper reports
+                N=10; see ``PAPER_INFERENCE_CONFIG``. Kept at 1 by default because it
+                multiplies inference cost linearly.
+            verbose: show the autoregressive progress bar.
+        """
+        df = self._prepare_frame(df)
+        df, x_timestamp = self._align_context(df, x_timestamp)
+        y_timestamp = self._as_series(y_timestamp, "y_timestamp")
+        self._check_history_boundary(x_timestamp, y_timestamp)
 
-        if not all(col in df.columns for col in self.price_cols):
-            raise ValueError(f"Price columns {self.price_cols} not found in DataFrame.")
-
-        df = df.copy()
-        if self.vol_col not in df.columns:
-            df[self.vol_col] = 0.0  # Fill missing volume with zeros
-            df[self.amt_vol] = 0.0  # Fill missing amount with zeros
-        if self.amt_vol not in df.columns and self.vol_col in df.columns:
-            df[self.amt_vol] = df[self.vol_col] * df[self.price_cols].mean(axis=1)
-
-        if df[self.price_cols + [self.vol_col, self.amt_vol]].isnull().values.any():
-            raise ValueError("Input DataFrame contains NaN values in price or volume columns.")
+        if len(y_timestamp) != pred_len:
+            raise ValueError(
+                f"y_timestamp has {len(y_timestamp)} entries but pred_len={pred_len}."
+            )
 
         x_time_df = calc_time_stamps(x_timestamp)
         y_time_df = calc_time_stamps(y_timestamp)
@@ -559,7 +662,7 @@ class KronosPredictor:
         return pred_df
 
 
-    def predict_batch(self, df_list, x_timestamp_list, y_timestamp_list, pred_len, T=1.0, top_k=0, top_p=0.9, sample_count=1, verbose=True):
+    def predict_batch(self, df_list, x_timestamp_list, y_timestamp_list, pred_len, T=0.6, top_k=0, top_p=0.9, sample_count=1, verbose=True):
         """
         Perform parallel (batch) prediction on multiple time series. All series must have the same historical length and prediction length (pred_len).
 
@@ -595,24 +698,14 @@ class KronosPredictor:
         y_lens = []
 
         for i in range(num_series):
-            df = df_list[i]
-            if not isinstance(df, pd.DataFrame):
-                raise ValueError(f"Input at index {i} is not a pandas DataFrame.")
-            if not all(col in df.columns for col in self.price_cols):
-                raise ValueError(f"DataFrame at index {i} is missing price columns {self.price_cols}.")
+            try:
+                df = self._prepare_frame(df_list[i])
+            except ValueError as exc:
+                raise ValueError(f"DataFrame at index {i}: {exc}") from exc
 
-            df = df.copy()
-            if self.vol_col not in df.columns:
-                df[self.vol_col] = 0.0
-                df[self.amt_vol] = 0.0
-            if self.amt_vol not in df.columns and self.vol_col in df.columns:
-                df[self.amt_vol] = df[self.vol_col] * df[self.price_cols].mean(axis=1)
-
-            if df[self.price_cols + [self.vol_col, self.amt_vol]].isnull().values.any():
-                raise ValueError(f"DataFrame at index {i} contains NaN values in price or volume columns.")
-
-            x_timestamp = x_timestamp_list[i]
-            y_timestamp = y_timestamp_list[i]
+            df, x_timestamp = self._align_context(df, x_timestamp_list[i])
+            y_timestamp = self._as_series(y_timestamp_list[i], "y_timestamp")
+            self._check_history_boundary(x_timestamp, y_timestamp)
 
             x_time_df = calc_time_stamps(x_timestamp)
             y_time_df = calc_time_stamps(y_timestamp)

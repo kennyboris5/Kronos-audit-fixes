@@ -5,6 +5,13 @@ from datetime import datetime, timedelta
 import os
 import time
 import random
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from trade_calendar import get_trading_days
+
+# 真实数据源全部失败时，默认不再伪造 K 线
+ALLOW_SYNTHETIC_FALLBACK = False
 
 
 def get_stock_market(stock_code):
@@ -213,7 +220,7 @@ def get_stock_data_akshare(stock_code="002354", start_year=2024, end_year=2025):
         # 获取数据
         df = ak.stock_zh_a_hist(symbol=stock_code, period="daily",
                                start_date=start_date, end_date=end_date,
-                               adjust="qfq")
+                               adjust="")
 
         if df is not None and not df.empty:
             # 重命名列以匹配我们的格式
@@ -377,20 +384,29 @@ def get_stock_data_with_retry(stock_code="002354", start_year=2024, end_year=202
             else:
                 print(f"⚠️ 数据未包含目标年份数据")
 
-    print("❌ 所有真实数据源都失败，使用示例数据...")
-    return create_sample_data(stock_code, start_year, end_year)
+    print("❌ 所有真实数据源都失败")
+    if ALLOW_SYNTHETIC_FALLBACK:
+        print("⚠️ 使用合成示例数据（仅用于界面测试，结果无市场含义）")
+        return create_sample_data(stock_code, start_year, end_year)
+
+    raise RuntimeError(
+        f"无法获取 {stock_code} 的真实行情，且已禁用合成数据回退。"
+        "请检查网络/数据源，或在明确知道后果时将 ALLOW_SYNTHETIC_FALLBACK 设为 True。"
+    )
 
 
 def create_sample_data(stock_code="002354", start_year=2024, end_year=2025):
     """
     创建更真实的示例数据
+
+    WARNING: synthetic random walk, not market data. Only for UI smoke tests.
     """
     print(f"📊 创建 {start_year}-{end_year} 年的示例数据...")
 
     # 生成交易日（排除周末）
     start_date = datetime(start_year, 1, 1)
     end_date = datetime.now()
-    all_dates = pd.bdate_range(start=start_date, end=end_date, freq='B')
+    all_dates = get_trading_days(start_date, end_date)
 
     # 只保留目标年份的数据
     trading_dates = [date for date in all_dates if start_year <= date.year <= end_year]

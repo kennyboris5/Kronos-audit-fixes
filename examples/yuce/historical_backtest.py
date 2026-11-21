@@ -3,6 +3,7 @@ import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
 import os
+import sys
 from datetime import datetime, timedelta
 import warnings
 
@@ -12,15 +13,28 @@ warnings.filterwarnings('ignore')
 plt.rcParams['font.sans-serif'] = ['SimHei']
 plt.rcParams['axes.unicode_minus'] = False
 
+sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+try:
+    from model import Kronos, KronosTokenizer, KronosPredictor
+    MODEL_IMPORT_OK = True
+except ImportError:
+    MODEL_IMPORT_OK = False
+
 
 class HistoricalBacktester:
     """
     历史回测类：用历史数据验证模型预测效果
     """
 
-    def __init__(self, data_dir, initial_capital=100000):
+    def __init__(self, data_dir, initial_capital=100000, predictor=None, max_context=512,
+                 T=0.6, top_p=0.9, sample_count=1):
         self.data_dir = data_dir
         self.initial_capital = initial_capital
+        self.predictor = predictor
+        self.max_context = max_context
+        self.T = T
+        self.top_p = top_p
+        self.sample_count = sample_count
 
     def load_historical_data(self, stock_code):
         """加载历史数据"""
@@ -56,21 +70,22 @@ class HistoricalBacktester:
 
     def simulate_model_prediction(self, df, lookback_days=60, pred_days=30):
         """
-        模拟模型预测：使用历史数据进行"预测"，然后与实际结果对比
+        使用 Kronos 模型对每个历史窗口做真实预测，并与随后的真实行情对比。
+
+        Note: this used to call a random-walk placeholder, so the "backtest" measured
+        a synthetic process rather than the model. It now requires a real predictor.
         """
         results = []
 
-        # 从数据中选取多个时间点进行"预测"
+        # 从数据中选取多个时间点进行滚动预测
         test_points = range(lookback_days, len(df) - pred_days, pred_days)
 
         for start_idx in test_points:
-            # 模拟预测：使用前lookback_days天数据"预测"后pred_days天
             historical_data = df.iloc[start_idx - lookback_days:start_idx]
             actual_future = df.iloc[start_idx:start_idx + pred_days]
 
-            # 简单的预测策略（这里应该替换为您的实际模型预测）
-            # 这里使用移动平均作为示例预测
-            pred_close = self.simple_prediction(historical_data, pred_days)
+            pred_close = self.model_predict(historical_data, actual_future.index)
+            last_close = float(historical_data['close'].iloc[-1])
 
             # 记录结果
             for i in range(min(len(pred_close), len(actual_future))):
@@ -78,40 +93,85 @@ class HistoricalBacktester:
                     'date': actual_future.index[i],
                     'actual_close': actual_future['close'].iloc[i],
                     'predicted_close': pred_close[i],
+                    'last_close': last_close,
                     'lookback_start': historical_data.index[0],
                     'prediction_date': historical_data.index[-1]
                 })
 
-        return pd.DataFrame(results)
+        return pd.DataFrame(results).set_index('date')
 
-    def simple_prediction(self, historical_data, pred_days):
-        """简单的预测方法（示例）"""
-        # 使用移动平均 + 随机波动作为预测
+    def model_predict(self, historical_data, future_dates):
+        """Run Kronos inference over one history window."""
+        if self.predictor is None:
+            raise RuntimeError(
+                "没有可用的 Kronos predictor。该脚本衡量的是模型表现，"
+                "请传入 predictor=KronosPredictor(model, tokenizer)，"
+                "而不要使用随机游走占位预测。"
+            )
+
+        feature_cols = [c for c in ['open', 'high', 'low', 'close', 'volume', 'amount']
+                        if c in historical_data.columns]
+        x_df = historical_data[feature_cols].reset_index(drop=True)
+        x_timestamp = pd.Series(pd.DatetimeIndex(historical_data.index))
+        y_timestamp = pd.Series(pd.DatetimeIndex(future_dates))
+
+        pred_df = self.predictor.predict(
+            df=x_df,
+            x_timestamp=x_timestamp,
+            y_timestamp=y_timestamp,
+            pred_len=len(y_timestamp),
+            T=self.T,
+            top_k=0,
+            top_p=self.top_p,
+            sample_count=self.sample_count,
+            verbose=False,
+        )
+        return pred_df['close'].to_numpy()
+
+    @staticmethod
+    def random_walk_baseline(historical_data, pred_days, seed=0):
+        """Explicit random-walk baseline, kept only for side-by-side comparison.
+
+        Not a model prediction; any metric computed from it must be labelled as a
+        baseline rather than as Kronos performance.
+        """
+        rng = np.random.default_rng(seed)
         last_price = historical_data['close'].iloc[-1]
         avg_volatility = historical_data['close'].pct_change().std()
+        if not np.isfinite(avg_volatility) or avg_volatility <= 0:
+            avg_volatility = 0.01
 
-        predictions = []
+        prices = []
         current_price = last_price
-
         for _ in range(pred_days):
-            # 模拟价格变化（正态分布）
-            change = np.random.normal(0, avg_volatility)
-            current_price = current_price * (1 + change)
-            predictions.append(current_price)
-
-        return predictions
+            current_price = current_price * (1 + rng.normal(0, avg_volatility))
+            prices.append(current_price)
+        return prices
 
     def calculate_prediction_accuracy(self, results_df):
-        """计算预测准确率"""
+        """计算预测准确率
+
+        The original "预测准确率" was `abs_error_pct < 5%`, which overstates accuracy
+        for a 30-day horizon and conflates magnitude error with directional skill.
+        Both are reported separately here.
+        """
         results_df['error'] = results_df['predicted_close'] - results_df['actual_close']
         results_df['error_pct'] = results_df['error'] / results_df['actual_close']
         results_df['abs_error_pct'] = abs(results_df['error_pct'])
 
+        # 方向判断：相对“预测时点已知的最后一个收盘价”，而非跨窗口 diff
+        if 'last_close' in results_df.columns:
+            pred_dir = np.sign(results_df['predicted_close'] - results_df['last_close'])
+            actual_dir = np.sign(results_df['actual_close'] - results_df['last_close'])
+        else:
+            pred_dir = np.sign(results_df['predicted_close'].diff())
+            actual_dir = np.sign(results_df['actual_close'].diff())
+
         accuracy_metrics = {
-            '平均绝对误差率': results_df['abs_error_pct'].mean(),
-            '预测准确率': (results_df['abs_error_pct'] < 0.05).mean(),  # 误差小于5%算准确
-            '方向准确率': (np.sign(results_df['predicted_close'].diff()) ==
-                           np.sign(results_df['actual_close'].diff())).mean(),
+            '平均绝对误差率(MAPE)': results_df['abs_error_pct'].mean(),
+            '平均绝对误差(MAE)': results_df['error'].abs().mean(),
+            '命中率(误差<5%)': (results_df['abs_error_pct'] < 0.05).mean(),
+            '方向准确率': float((pred_dir == actual_dir).mean()),
             '相关系数': results_df['predicted_close'].corr(results_df['actual_close'])
         }
 
@@ -333,17 +393,33 @@ class HistoricalBacktester:
             return None, None, None
 
 
+def build_predictor(device="cpu", max_context=512):
+    """Load the published Kronos weights for a real backtest."""
+    if not MODEL_IMPORT_OK:
+        raise RuntimeError(
+            "无法导入 Kronos 模型（model 包）。请在仓库根目录下运行，或检查依赖安装。"
+        )
+    tokenizer = KronosTokenizer.from_pretrained("NeoQuasar/Kronos-Tokenizer-base")
+    model = Kronos.from_pretrained("NeoQuasar/Kronos-base")
+    return KronosPredictor(model, tokenizer, device=device, max_context=max_context)
+
+
 def main():
     """主函数"""
-    # 配置参数
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+    # 配置参数（改为仓库内相对路径，避免硬编码作者本地目录）
     BACKTEST_CONFIG = {
         "stock_code": "300418",
-        "data_dir": r"D:\lianghuajiaoyi\Kronos\examples\data",
-        "output_dir": r"D:\lianghuajiaoyi\Kronos\examples\historical_backtest",
+        "data_dir": os.path.join(repo_root, "data"),
+        "output_dir": os.path.join(os.path.dirname(os.path.abspath(__file__)), "historical_backtest"),
         "initial_capital": 100000,
         "lookback_days": 60,  # 使用60天历史数据
         "pred_days": 30,  # 预测30天
-        "threshold": 0.03  # 3%的交易阈值
+        "threshold": 0.03,  # 3%的交易阈值
+        "device": "cpu",
+        "model_id": "NeoQuasar/Kronos-base",
+        "tokenizer_id": "NeoQuasar/Kronos-Tokenizer-base",
     }
 
     print("🤖 Kronos模型历史回测系统")
@@ -354,10 +430,14 @@ def main():
     print(f"初始资金: {BACKTEST_CONFIG['initial_capital']:,.0f}元")
     print()
 
-    # 创建回测器并运行
+    # 创建回测器并运行（必须使用真实模型，否则无法衡量模型表现）
+    print("🔄 加载 Kronos 模型...")
+    predictor = build_predictor(device=BACKTEST_CONFIG["device"])
+
     backtester = HistoricalBacktester(
         data_dir=BACKTEST_CONFIG["data_dir"],
-        initial_capital=BACKTEST_CONFIG["initial_capital"]
+        initial_capital=BACKTEST_CONFIG["initial_capital"],
+        predictor=predictor
     )
 
     accuracy, performance, results = backtester.run_complete_backtest(

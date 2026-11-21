@@ -43,9 +43,16 @@ class QlibTestDataset(Dataset):
         self.config = config
         self.window_size = config.lookback_window + config.predict_window
         self.symbols = list(self.data.keys())
-        self.feature_list = config.feature_list
+        self.feature_list = list(config.feature_list)
         self.time_feature_list = config.time_feature_list
         self.indices = []
+
+        # The tokenizer has d_in=6 and downstream code indexes `close` explicitly;
+        # fail loudly instead of silently training on a reordered feature vector.
+        if len(self.feature_list) != 6:
+            raise ValueError(f"feature_list must contain exactly 6 fields, got {self.feature_list}")
+        if 'close' not in self.feature_list:
+            raise ValueError(f"feature_list must contain 'close', got {self.feature_list}")
 
         print("Preprocessing and building indices for test dataset...")
         for symbol in self.symbols:
@@ -86,7 +93,17 @@ class QlibTestDataset(Dataset):
         x = (x - x_mean) / (x_std + 1e-5)
         x = np.clip(x, -self.config.clip, self.config.clip)
 
-        return torch.from_numpy(x), torch.from_numpy(x_stamp), torch.from_numpy(y_stamp), symbol, timestamp
+        # Return the normalisation statistics as well: without them the caller can
+        # only ever produce z-space signals (see generate_predictions).
+        return (
+            torch.from_numpy(x),
+            torch.from_numpy(x_stamp),
+            torch.from_numpy(y_stamp),
+            torch.from_numpy(x_mean.astype(np.float32)),
+            torch.from_numpy(x_std.astype(np.float32)),
+            symbol,
+            timestamp,
+        )
 
 
 # =================================================================================
@@ -225,15 +242,17 @@ def collate_fn_for_inference(batch):
         A single tuple containing the batched data.
     """
     # Unzip the list of samples into separate lists for each data type
-    x, x_stamp, y_stamp, symbols, timestamps = zip(*batch)
+    x, x_stamp, y_stamp, x_mean, x_std, symbols, timestamps = zip(*batch)
 
     # Stack the tensors to create a batch
     x_batch = torch.stack(x, dim=0)
     x_stamp_batch = torch.stack(x_stamp, dim=0)
     y_stamp_batch = torch.stack(y_stamp, dim=0)
+    x_mean_batch = torch.stack(x_mean, dim=0)
+    x_std_batch = torch.stack(x_std, dim=0)
 
     # Return the strings and timestamps as lists
-    return x_batch, x_stamp_batch, y_stamp_batch, list(symbols), list(timestamps)
+    return x_batch, x_stamp_batch, y_stamp_batch, x_mean_batch, x_std_batch, list(symbols), list(timestamps)
 
 
 def generate_predictions(config: dict, test_data: dict) -> dict[str, pd.DataFrame]:
@@ -262,8 +281,9 @@ def generate_predictions(config: dict, test_data: dict) -> dict[str, pd.DataFram
     )
 
     results = defaultdict(list)
+    close_idx = dataset.feature_list.index('close')
     with torch.no_grad():
-        for x, x_stamp, y_stamp, symbols, timestamps in tqdm(loader, desc="Inference"):
+        for x, x_stamp, y_stamp, x_mean, x_std, symbols, timestamps in tqdm(loader, desc="Inference"):
             preds = auto_regressive_inference(
                 tokenizer, model, x.to(device), x_stamp.to(device), y_stamp.to(device),
                 max_context=config['max_context'], pred_len=config['pred_len'], clip=config['clip'],
@@ -272,13 +292,23 @@ def generate_predictions(config: dict, test_data: dict) -> dict[str, pd.DataFram
             # You can try commenting on this line to keep the history data
             preds = preds[:, -config['pred_len']:, :]
 
-            # The 'close' price is at index 3 in `feature_list`
-            last_day_close = x[:, -1, 3].numpy()
+            # De-normalise before building the signal. Earlier the z-scored
+            # prediction was differenced against a z-scored last close, so the
+            # "signal" stayed in z space and was scaled by each symbol's own
+            # volatility, making cross-sectional ranking meaningless.
+            mean_close = x_mean[:, close_idx].numpy()
+            std_close = x_std[:, close_idx].numpy()
+            last_close_z = x[:, -1, close_idx].numpy()
+            last_close = last_close_z * (std_close + 1e-5) + mean_close
+            pred_close = preds[:, :, close_idx] * (std_close[:, None] + 1e-5) + mean_close[:, None]
+
+            # Paper eq. (11): r_hat = p_hat_{t+H} / p_t - 1, a real return.
+            rets = pred_close / np.maximum(last_close[:, None], 1e-8) - 1.0
             signals = {
-                'last': preds[:, -1, 3] - last_day_close,
-                'mean': np.mean(preds[:, :, 3], axis=1) - last_day_close,
-                'max': np.max(preds[:, :, 3], axis=1) - last_day_close,
-                'min': np.min(preds[:, :, 3], axis=1) - last_day_close,
+                'last': rets[:, -1],
+                'mean': np.mean(rets, axis=1),
+                'max': np.max(rets, axis=1),
+                'min': np.min(rets, axis=1),
             }
 
             for i in range(len(symbols)):

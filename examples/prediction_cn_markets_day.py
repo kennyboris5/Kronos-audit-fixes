@@ -29,7 +29,9 @@ import akshare as ak
 import matplotlib.pyplot as plt
 import sys
 sys.path.append("../")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from model import Kronos, KronosTokenizer, KronosPredictor
+from trade_calendar import next_trading_days
 
 save_dir = "./outputs"
 os.makedirs(save_dir, exist_ok=True)
@@ -112,7 +114,7 @@ def load_data(symbol: str) -> pd.DataFrame:
 def prepare_inputs(df):
     x_df = df.iloc[-LOOKBACK:][["open","high","low","close","volume","amount"]]
     x_timestamp = df.iloc[-LOOKBACK:]["date"]
-    y_timestamp = pd.bdate_range(start=df["date"].iloc[-1] + pd.Timedelta(days=1), periods=PRED_LEN)
+    y_timestamp = next_trading_days(df["date"].iloc[-1], PRED_LEN)
     return x_df, pd.Series(x_timestamp), pd.Series(y_timestamp)
 
 def apply_price_limits(pred_df, last_close, limit_rate=0.1):
